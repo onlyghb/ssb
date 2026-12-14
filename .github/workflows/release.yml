@@ -6,7 +6,22 @@ permissions:
   contents: read
 
 jobs:
+  # The bundled core follows the official latest stable release. Look it up once,
+  # so that every package and the release notes name the same version.
+  core:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: latest
+        working-directory: scripts
+        run: |
+          version="$(python3 -c 'import package; print(package.latest_core())')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: core
     strategy:
       fail-fast: false
       matrix:
@@ -39,20 +54,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build and package
         shell: bash
+        env:
+          CORE_VERSION: ${{ needs.core.outputs.version }}
         run: |
           export SSB_VERSION="${GITHUB_REF_NAME#v}"
           if [ '${{ matrix.os }}' = linux ]; then
             export CC=musl-gcc
           fi
           cargo build --release --locked --target '${{ matrix.target }}'
-          python scripts/package.py --binary target/${{ matrix.target }}/release/ssb${{ matrix.os == 'windows' && '.exe' || '' }} --os '${{ matrix.os }}' --arch '${{ matrix.arch }}' --version "$SSB_VERSION" --output dist
+          python scripts/package.py --binary target/${{ matrix.target }}/release/ssb${{ matrix.os == 'windows' && '.exe' || '' }} --os '${{ matrix.os }}' --arch '${{ matrix.arch }}' --version "$SSB_VERSION" --core-version "$CORE_VERSION" --output dist
+      # That core may be newer than any ssb was tested with. Let it check the
+      # default config too, as verify.py only covers one without a TUN.
+      - name: Check ssb with the bundled core
+        if: matrix.os == 'linux'
+        run: |
+          mkdir bundle
+          tar -xzf dist/*-with-singbox.tar.gz -C bundle
+          bundle/ssb add 'trojan://password@example.com:443#check'
+          python3 scripts/verify.py --ssb bundle/ssb --core bundle/data/sing-box
       - uses: actions/upload-artifact@v4
         with:
           name: ssb-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
 
   publish:
-    needs: package
+    needs: [core, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -73,7 +99,7 @@ jobs:
             - 节点导入、订阅更新、自动测速及域名分流。
             - 设置校验失败保留原配置，支持 sing-box 1.14。
 
-            精简包运行 `ssb install` 下载内核；`with-singbox` 完整包附带 sing-box 1.14.3。
+            精简包运行 `ssb install` 下载内核；`with-singbox` 完整包附带 sing-box ${{ needs.core.outputs.version }}。
             TUN 需要 Linux root/CAP_NET_ADMIN 或 Windows 管理员权限。
-            附带的 sing-box 官方二进制遵循 GPL-3.0，版权归 SagerNet；对应源码：https://github.com/SagerNet/sing-box/tree/v1.14.3。
+            附带的 sing-box 官方二进制遵循 GPL-3.0，版权归 SagerNet；[对应源码](https://github.com/SagerNet/sing-box/tree/v${{ needs.core.outputs.version }})。
           files: dist/*

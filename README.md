@@ -8,7 +8,7 @@
 
 ## 安装
 
-从 [Releases](https://github.com/onlyghb/ssb-rust/releases/latest) 下载压缩包（Linux `.tar.gz`、Windows `.zip`，均有 amd64 / arm64），解压到独立目录。带 `with-singbox` 的完整包已含内核，精简包先运行 `ssb install`。
+从 [Releases](https://github.com/onlyghb/ssb-rust/releases/latest) 下载压缩包（Linux `.tar.gz`、Windows `.zip`，均有 amd64 / arm64），解压到独立目录。带 `with-singbox` 的完整包已含发布时官方最新稳定版的 sing-box，精简包先运行 `ssb install` 下载。
 
 ```bash
 ./ssb install  # 完整包可跳过

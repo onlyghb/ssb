@@ -4,11 +4,24 @@ import argparse
 import hashlib
 import io
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
 import urllib.request
 import zipfile
+
+
+def latest_core():
+    """Return the version of the latest stable sing-box release."""
+    request = urllib.request.Request("https://github.com/SagerNet/sing-box/releases/latest",
+                                     headers={"User-Agent": "ssb-release"})
+    # Redirects to .../releases/tag/v1.2.3; unlike the API, without a rate limit.
+    with urllib.request.urlopen(request, timeout=60) as response:
+        version = response.geturl().rsplit("/v", 1)[-1]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise RuntimeError(f"unexpected latest sing-box release: {version}")
+    return version
 
 
 def archive(stage, target, windows):
@@ -29,11 +42,16 @@ def main():
     parser.add_argument("--os", required=True, choices=["linux", "windows"])
     parser.add_argument("--arch", required=True, choices=["amd64", "arm64"])
     parser.add_argument("--version", required=True)
-    parser.add_argument("--core-version", default="1.14.3")
+    parser.add_argument("--core-version", help="sing-box version to bundle (default: the latest stable release)")
     parser.add_argument("--output", default="dist")
     parser.add_argument("--slim-only", action="store_true")
     args = parser.parse_args()
-    if any("/" in v or "\\" in v or v in ("", ".", "..") for v in (args.version, args.core_version)):
+    versions = [args.version]
+    if not args.slim_only:
+        if args.core_version is None:
+            args.core_version = latest_core()
+        versions.append(args.core_version)
+    if any("/" in v or "\\" in v or v in ("", ".", "..") for v in versions):
         parser.error("invalid version")
     root = Path(__file__).resolve().parent.parent
     output = Path(args.output).resolve()

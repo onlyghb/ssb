@@ -5,16 +5,17 @@ COPY build.rs ./
 COPY src ./src
 RUN cargo build --release --locked
 
+# The official latest stable core, checked against GitHub's SHA-256.
+FROM debian:bookworm-slim AS core
+COPY --from=build /src/target/release/ssb /ssb
+# Fetched on every build, so that a new release is not hidden by a cached layer.
+ADD https://api.github.com/repos/SagerNet/sing-box/releases/latest /release.json
+RUN /ssb --dir /core install
+
 FROM debian:bookworm-slim
-ARG SINGBOX_VERSION=1.14.3
-ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-    && case "$TARGETARCH" in amd64|arm64) arch="$TARGETARCH";; *) exit 1;; esac \
-    && mkdir -p /opt/ssb/data \
-    && curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-${arch}.tar.gz" \
-       | tar -xz -C /opt/ssb/data --strip-components=1 "sing-box-${SINGBOX_VERSION}-linux-${arch}/sing-box" \
-    && mv /opt/ssb/data/sing-box /usr/local/bin/sing-box \
-    && apt-get purge -y --auto-remove curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=core /core/data/sing-box /usr/local/bin/sing-box
 COPY --from=build /src/target/release/ssb /opt/ssb/ssb
 WORKDIR /opt/ssb
 ENV SSB_DIR=/opt/ssb
