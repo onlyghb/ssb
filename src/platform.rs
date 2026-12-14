@@ -230,24 +230,70 @@ pub fn host_has_ipv6() -> bool {
     }
 }
 
-/// True only when the kernel has no IPv6 stack at all (booted with
-/// `ipv6.disable=1` or built without IPv6): no IPv6 packet can be sent, and
-/// IPv6 policy rules fail with EAFNOSUPPORT. The `disable_ipv6` sysctl keeps
-/// AF_INET6 sockets and rules working, so it never counts; probe errors count
-/// as a present stack.
+/// The kernel's IPv6 support, as far as it decides whether an IPv4-only TUN can
+/// keep IPv6 traffic from bypassing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6Kernel {
+    /// Policy rules work. Inconclusive probes count too: if the guess is wrong,
+    /// the core fails to start instead of leaking.
+    Full,
+    /// IPv6 works, but its policy rules are refused: built without
+    /// `CONFIG_IPV6_MULTIPLE_TABLES`, as on NVIDIA Jetson Thor.
+    NoRules,
+    /// No IPv6 stack (`ipv6.disable=1`, or built without it): no IPv6 packet
+    /// can be sent. The `disable_ipv6` sysctl keeps the stack, so it never
+    /// counts.
+    Absent,
+}
+
 #[cfg(target_os = "linux")]
-pub fn ipv6_stack_absent() -> bool {
+pub fn ipv6_kernel() -> Ipv6Kernel {
+    // Before the rules: opening a socket loads an IPv6 stack built as a module.
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    let absent =
+        fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAFNOSUPPORT);
     if fd >= 0 {
         unsafe { libc::close(fd) };
-        return false;
     }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EAFNOSUPPORT)
-        && ipv6_rule_supported() == 0
+    match ipv6_rule_supported() {
+        0 if absent => Ipv6Kernel::Absent,
+        0 => Ipv6Kernel::NoRules,
+        _ => Ipv6Kernel::Full,
+    }
 }
 #[cfg(not(target_os = "linux"))]
-pub fn ipv6_stack_absent() -> bool {
-    false
+pub fn ipv6_kernel() -> Ipv6Kernel {
+    Ipv6Kernel::Full
+}
+
+/// Whether IPv6 is switched on, so that traffic could leave over it. Switching
+/// it off by sysctl or NetworkManager removes the addresses this looks at. An
+/// unreadable table counts as on.
+#[cfg(target_os = "linux")]
+pub fn ipv6_enabled() -> bool {
+    std::fs::read_to_string("/proc/net/if_inet6").map_or(true, |table| {
+        ipv6_addresses_usable(&table, |name| {
+            Path::new("/sys/class/net")
+                .join(name)
+                .join("device")
+                .exists()
+        })
+    })
+}
+#[cfg(not(target_os = "linux"))]
+pub fn ipv6_enabled() -> bool {
+    host_has_ipv6()
+}
+
+/// Reads `/proc/net/if_inet6`. A link-local address counts only on a physical
+/// interface, where a router may add a global one at any time; bridges, veths
+/// and the TUN itself have one even when the uplink's IPv6 is off.
+#[cfg(target_os = "linux")]
+pub fn ipv6_addresses_usable(table: &str, physical: impl Fn(&str) -> bool) -> bool {
+    table.lines().any(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        matches!(fields[..], [_, _, _, scope, _, name] if scope == "00" || physical(name))
+    })
 }
 
 #[cfg(target_os = "linux")]

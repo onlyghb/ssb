@@ -369,8 +369,8 @@ fn empty_nodes_cannot_start_restart_run_or_select_direct() {
         serde_json::from_value(serde_json::json!({"tag":"invalid","outbound":null})).unwrap(),
     );
     for result in [
-        a.start(),
-        a.restart(),
+        a.start().map(drop),
+        a.restart().map(drop),
         a.run_core(),
         a.select_node("direct"),
     ] {
@@ -379,6 +379,23 @@ fn empty_nodes_cannot_start_restart_run_or_select_direct() {
     assert!(!a.dirs.binary().exists());
     assert!(!a.dirs.config().exists());
     assert!(!a.dirs.pid().exists());
+}
+#[cfg(unix)]
+#[test]
+fn start_returns_its_warnings_for_the_caller_to_show() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.add_nodes("vless://u@plain.test:80#plain").unwrap();
+    a.state.settings.tun_enabled = false;
+    fake_core(
+        &mut a,
+        "#!/bin/sh\nwhile [ \"$1\" = run ]; do sleep 1; done\n",
+    );
+    let warning = a.start();
+    let stopped = a.stop();
+    assert!(warning.unwrap().contains("1 个节点未加密"));
+    stopped.unwrap();
 }
 #[cfg(target_os = "linux")]
 #[test]

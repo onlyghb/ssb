@@ -25,7 +25,7 @@ def main():
         data.mkdir()
         # Use a fake checker in this test; the real core is exercised by verify.py.
         core = data / "test-core"
-        core.write_text("#!/bin/sh\nexit 0\n")
+        core.write_text('#!/bin/sh\nwhile [ "$1" = run ]; do sleep 1; done\n')
         core.chmod(0o755)
         (data / "state.json").write_text(json.dumps({"settings": {"tun_enabled": False, "singbox_path": str(core), "api_listen": "127.0.0.1:1"}}))
         pid, master = pty.fork()
@@ -80,6 +80,20 @@ def main():
             send("\x1b")
             send("4\r")  # route_mode rule -> global
             wait_for(lambda: state()["settings"]["route_mode"] == "global", "setting toggle was not saved")
+            # A start with warnings (here: an unencrypted node) shows them in the
+            # message line; printing them would scroll the screen.
+            pid_file = Path(base) / "run/sing-box.pid"
+            send("\x1b")
+            send("3a")
+            send("vless://u@c.test:80#明文\r")
+            wait_for(lambda: len(state()["manual_nodes"]) == 2, "plaintext node was not added")
+            captured.clear()
+            send("s")
+            wait_for(pid_file.exists, "start did not launch the core")
+            drain(2)
+            assert b"\n" not in captured, "start printed over the TUI:\n" + captured.decode(errors="replace")
+            send("s")
+            wait_for(lambda: not pid_file.exists(), "stop did not end the core")
             send("?")
             send("\x1b")
             send("1")
@@ -94,7 +108,7 @@ def main():
                 if got:
                     assert os.waitstatus_to_exitcode(status) == 0, captured.decode(errors="replace")[-3000:]
                     assert b"\x1b[?1049l" in captured, "alternate screen was not restored"
-                    print("PASS: real PTY tabs, Unicode paste/search, filtered deletion, setting correction, help, resize, exit")
+                    print("PASS: real PTY tabs, Unicode paste/search, filtered deletion, setting correction, start/stop, help, resize, exit")
                     return
                 drain(0.1)
             raise AssertionError("TUI did not exit")

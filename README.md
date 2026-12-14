@@ -57,7 +57,8 @@ ssb run-core                   前台运行内核
 
 - 默认国内直连、其余走 PROXY，路由模式可选 `rule` / `global`；自定义分流优先，`example.com` 含子域名，`.cn` 仅匹配后缀。
 - 国内 DNS 填 IP；代理 DNS 支持 IP、域名或 HTTPS DoH URL。
-- IPv6 可选 `auto` / `on` / `off`，未启用时拒绝 IPv6 连接。TUN 开启严格路由（内核以 `ipv6.disable=1` 启动时除外）。
+- IPv6 可选 `auto` / `on` / `off`，未启用时拒绝 IPv6 连接，TUN 用严格路由阻断 IPv6（内核以 `ipv6.disable=1` 启动时不需要）。
+- 内核缺少 `CONFIG_IPV6_MULTIPLE_TABLES` 时（如 NVIDIA Jetson Thor），TUN 照常启动，但 IPv6 无法阻断、可能绕过代理，`start` 和 `doctor` 会警告。可关闭系统 IPv6（`sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1`），或开启 `auto_redirect` 改用 nftables 阻断（需内核支持）。
 - 无节点时拒绝启动内核，配置阻断全部连接和 DNS。
 - 内核无法加载的节点（如不支持的传输或插件）会被跳过，不影响其余节点；`status`、节点页会标出原因。sing-box JSON 订阅只导入代理协议出站，并去掉引用本机文件的字段。
 - 规则集默认从 jsDelivr 下载，可改用 GitHub 源或 `https://` 镜像；经镜像下载的内核按 SHA-256 校验。

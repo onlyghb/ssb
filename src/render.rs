@@ -1,7 +1,8 @@
 //! sing-box 1.14 configuration. Keep API services and explicit HTTP clients;
 //! clash_api and implicit download clients are deliberately not used.
 use crate::{
-    link, platform,
+    link,
+    platform::{self, Ipv6Kernel},
     profile::{split_listen, Dirs, Settings, State},
 };
 use anyhow::Result;
@@ -64,31 +65,60 @@ fn custom_rule(domains: &[String], key: &str, value: &str) -> Value {
 pub struct Host {
     /// IPv6 is usable; `ipv6 = auto` follows it.
     pub ipv6: bool,
-    /// The kernel has no IPv6 stack at all (see `platform::ipv6_stack_absent`).
-    pub ipv6_absent: bool,
+    pub ipv6_kernel: Ipv6Kernel,
     pub linux: bool,
 }
 impl Host {
     pub fn detect() -> Self {
         Self {
             ipv6: platform::host_has_ipv6(),
-            ipv6_absent: platform::ipv6_stack_absent(),
+            ipv6_kernel: platform::ipv6_kernel(),
             linux: cfg!(target_os = "linux"),
         }
+    }
+    /// Whether the TUN takes over IPv6 rather than keeping to IPv4.
+    fn uses_ipv6(&self, s: &Settings) -> bool {
+        match s.ipv6.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => self.ipv6,
+        }
+    }
+    /// With no IPv6 TUN address, strict_route installs an IPv6 unreachable
+    /// rule on Linux / a blocking WFP filter on Windows. Keep it enabled
+    /// independently of DNS/IPv6 preferences; AAAA filtering is not a firewall.
+    /// On Linux that rule is all strict_route adds, so it is left out where the
+    /// kernel would refuse the rule and fail startup. `ipv6 = on` needs such
+    /// rules for its own routes and still fails visibly there.
+    fn strict_route(&self, s: &Settings) -> bool {
+        if !self.linux || self.uses_ipv6(s) {
+            return true;
+        }
+        match self.ipv6_kernel {
+            Ipv6Kernel::Full => true,
+            // auto_redirect rejects IPv6 with nftables instead of that rule.
+            Ipv6Kernel::NoRules => s.auto_redirect,
+            Ipv6Kernel::Absent => false,
+        }
+    }
+    /// Whether the kernel has IPv6 but the TUN cannot block it, so that its
+    /// traffic may bypass the proxy. `start` and `doctor` warn about it.
+    pub fn leaves_ipv6_open(&self, s: &Settings) -> bool {
+        s.tun_enabled && self.ipv6_kernel == Ipv6Kernel::NoRules && !self.strict_route(s)
     }
 }
 
 pub fn build(st: &State, d: &Dirs) -> Result<Value> {
     build_host(st, d, Host::detect())
 }
-/// A host whose kernel has an IPv6 stack, usable or not.
+/// A host whose kernel can block IPv6, whether or not IPv6 is usable.
 pub fn build_for(st: &State, d: &Dirs, host_ipv6: bool, linux: bool) -> Result<Value> {
     build_host(
         st,
         d,
         Host {
             ipv6: host_ipv6,
-            ipv6_absent: false,
+            ipv6_kernel: Ipv6Kernel::Full,
             linux,
         },
     )
@@ -105,18 +135,9 @@ pub fn build_filtered(
     host: Host,
     exclude: &HashSet<String>,
 ) -> Result<Value> {
-    let Host {
-        ipv6: host_ipv6,
-        ipv6_absent,
-        linux,
-    } = host;
     let s = &st.settings;
     s.validate()?;
-    let v6 = match s.ipv6.as_str() {
-        "on" => true,
-        "off" => false,
-        _ => host_ipv6,
-    };
+    let v6 = host.uses_ipv6(s);
     let nodes: Vec<_> = st
         .all_nodes()
         .into_iter()
@@ -194,19 +215,11 @@ pub fn build_filtered(
         if v6 {
             addresses.push("fdfe:dcba:9876::1/126");
         }
-        // With no IPv6 TUN address, strict_route installs an IPv6 unreachable
-        // rule on Linux / a blocking WFP filter on Windows. Keep it enabled
-        // independently of DNS/IPv6 preferences; AAAA filtering is not a firewall.
-        // On Linux that rule (an nftables reject with auto_redirect) is all
-        // strict_route adds. A kernel without an IPv6 stack refuses it with
-        // EAFNOSUPPORT, failing startup up to sing-box 1.14.4, and cannot carry
-        // IPv6 at all, so there is nothing to block there.
-        let strict = !(linux && !v6 && ipv6_absent);
-        let mut tun = json!({"type":"tun","tag":"tun-in","address":addresses,"mtu":9000,"auto_route":true,"strict_route":strict,"stack":"mixed"});
+        let mut tun = json!({"type":"tun","tag":"tun-in","address":addresses,"mtu":9000,"auto_route":true,"strict_route":host.strict_route(s),"stack":"mixed"});
         if !v6 {
             tun["route_address"] = json!(["0.0.0.0/0"]);
         }
-        if linux && s.auto_redirect {
+        if host.linux && s.auto_redirect {
             tun["auto_redirect"] = true.into();
         }
         inbounds.push(tun);

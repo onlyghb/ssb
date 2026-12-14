@@ -205,7 +205,7 @@ fn run() -> Result<()> {
             println!("版本: {}", core::version(&a.dirs.binary())?);
         }
         "start" => {
-            a.start()?;
+            print_warning(&a.start()?);
             println!("已启动");
             dashboard(&a);
         }
@@ -214,7 +214,7 @@ fn run() -> Result<()> {
             println!("已停止");
         }
         "restart" => {
-            a.restart()?;
+            print_warning(&a.restart()?);
             println!("已重启");
         }
         "run-core" => a.run_core()?,
@@ -259,6 +259,11 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+fn print_warning(text: &str) {
+    if !text.is_empty() {
+        eprintln!("警告: {text}");
+    }
 }
 fn regen(a: &App) -> Result<()> {
     let warn = a.generate()?;

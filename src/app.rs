@@ -363,25 +363,40 @@ impl App {
         }
         Ok(())
     }
-    pub fn start(&self) -> Result<()> {
+    /// Locates a core that may run and gives it a fresh config. Returns the
+    /// warnings instead of printing them, which would garble the TUI.
+    fn prepare(&self) -> Result<(PathBuf, String)> {
+        let settings = &self.state.settings;
+        let bin = self.ensure_binary()?;
+        if settings.tun_enabled && !platform::has_tun_privilege(&bin) {
+            bail!("{}", platform::privilege_hint(&bin));
+        }
+        let host = render::Host::detect();
+        if settings.tun_enabled
+            && settings.ipv6 == "on"
+            && host.ipv6_kernel != platform::Ipv6Kernel::Full
+        {
+            bail!("内核不支持 IPv6 策略路由，TUN 无法接管 IPv6；请把 IPv6 设置改为 auto 或 off");
+        }
+        let ipv6 = core::ipv6_warning(settings, host, platform::ipv6_enabled());
+        let mut notes = vec![ipv6.unwrap_or_default().to_owned(), self.generate()?];
+        notes.retain(|n| !n.is_empty());
+        Ok((bin, notes.join("；")))
+    }
+    /// Returns the warnings to show next to the success message.
+    pub fn start(&self) -> Result<String> {
         self.require_nodes()?;
         if let Some(pid) = core::running(&self.dirs) {
             bail!("sing-box 已在运行 (pid {pid})");
         }
-        let bin = self.ensure_binary()?;
-        if self.state.settings.tun_enabled && !platform::has_tun_privilege(&bin) {
-            bail!("{}", platform::privilege_hint(&bin));
-        }
-        let warning = self.generate()?;
-        if !warning.is_empty() {
-            eprintln!("警告: {warning}");
-        }
-        core::start(&bin, &self.dirs)
+        let (bin, warning) = self.prepare()?;
+        core::start(&bin, &self.dirs)?;
+        Ok(warning)
     }
     pub fn stop(&self) -> Result<()> {
         core::stop(&self.dirs)
     }
-    pub fn restart(&self) -> Result<()> {
+    pub fn restart(&self) -> Result<String> {
         // Check before stopping a running core that still has its previous nodes.
         self.require_nodes()?;
         if core::running(&self.dirs).is_some() {
@@ -391,11 +406,7 @@ impl App {
     }
     pub fn run_core(&self) -> Result<()> {
         self.require_nodes()?;
-        let bin = self.ensure_binary()?;
-        if self.state.settings.tun_enabled && !platform::has_tun_privilege(&bin) {
-            bail!("{}", platform::privilege_hint(&bin));
-        }
-        let warning = self.generate()?;
+        let (bin, warning) = self.prepare()?;
         if !warning.is_empty() {
             eprintln!("警告: {warning}");
         }

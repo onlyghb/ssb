@@ -1,6 +1,7 @@
 use crate::{
-    platform,
+    platform::{self, Ipv6Kernel},
     profile::{self, Dirs, Settings, State},
+    render::Host,
 };
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
@@ -399,7 +400,7 @@ pub fn stop(d: &Dirs) -> Result<()> {
 fn start_hint(log: &str, bin: &Path) -> String {
     let l = log.to_lowercase();
     if l.contains("address family not supported") {
-        "\n提示：系统无法安装所需的 IPv6 路由或阻断规则。IPv6=on 时请改为 auto/off；否则请检查策略路由支持（内核仍有 IPv6 时，为避免绕过代理不会关闭严格路由）。也可关闭 TUN，仅使用显式应用代理。".into()
+        "\n提示：系统无法安装所需的 IPv6 路由或阻断规则。IPv6=on 时请改为 auto/off；否则请检查内核的策略路由支持。也可关闭 TUN，仅使用显式应用代理。".into()
     } else if l.contains("address already in use") || l.contains("only one usage of each socket") {
         format!("\n提示：端口被占用，运行 {SELF} doctor 检查，或更改 mixed/API 端口。")
     } else if l.contains("operation not permitted")
@@ -514,6 +515,38 @@ pub fn tail(d: &Dirs, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+/// What to tell the user while IPv6 may bypass the TUN. The risk and the way
+/// out come first: the TUI cuts its message off at the terminal width.
+pub fn ipv6_warning(s: &Settings, host: Host, ipv6_enabled: bool) -> Option<&'static str> {
+    (host.leaves_ipv6_open(s) && ipv6_enabled).then_some(
+        "IPv6 流量可能绕过代理直连，请关闭系统 IPv6 或开启 auto_redirect。\
+关闭 IPv6：sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 \
+（内核缺少 CONFIG_IPV6_MULTIPLE_TABLES，TUN 无法阻断 IPv6）",
+    )
+}
+/// The `doctor` row on IPv6: whether all is well, and why.
+pub fn ipv6_check(s: &Settings, host: Host, ipv6_enabled: bool) -> (bool, String) {
+    if let Some(warning) = ipv6_warning(s, host, ipv6_enabled) {
+        return (false, warning.into());
+    }
+    let mode = s.ipv6.as_str();
+    if mode == "on" && !host.ipv6 {
+        return (false, "IPv6 不可用，请改用 auto/off".into());
+    }
+    let detail = if host.leaves_ipv6_open(s) {
+        "内核缺少 IPv6 策略路由，TUN 无法阻断 IPv6；系统已关闭 IPv6，不受影响".into()
+    } else if host.ipv6_kernel == Ipv6Kernel::Absent {
+        "内核未启用 IPv6（如 ipv6.disable=1），不存在 IPv6 流量；TUN 省略 IPv6 阻断规则".into()
+    } else if mode == "off" {
+        "off：使用 IPv4，拒绝 IPv6 连接".into()
+    } else if host.ipv6 {
+        format!("IPv6 可用（{mode}）")
+    } else {
+        "IPv6 不可用，auto 使用 IPv4；TUN 严格路由仍阻断 IPv6".into()
+    };
+    (true, detail)
+}
+
 pub struct CheckResult {
     pub name: String,
     pub ok: bool,
@@ -554,27 +587,8 @@ pub fn doctor(d: &Dirs, st: &State) -> Vec<CheckResult> {
                 platform::privilege_hint(path)
             },
         );
-        let mode = st.settings.ipv6.as_str();
-        let supported = platform::host_has_ipv6();
-        let absent = platform::ipv6_stack_absent();
-        add(
-            "IPv6",
-            mode != "on" || supported,
-            if absent && mode != "on" {
-                "内核未启用 IPv6（如 ipv6.disable=1），不存在 IPv6 流量；TUN 省略 IPv6 阻断规则"
-                    .into()
-            } else if mode == "off" {
-                "off：使用 IPv4，拒绝 IPv6 连接".into()
-            } else if supported {
-                format!("IPv6 可用（{mode}）")
-            } else if absent {
-                "内核未启用 IPv6，请改用 auto/off".into()
-            } else if mode == "on" {
-                "IPv6 不可用；使用 auto/off 时，TUN 仍要求系统支持 IPv6 阻断规则".into()
-            } else {
-                "IPv6 不可用，auto 使用 IPv4；TUN 严格路由仍阻断 IPv6".into()
-            },
-        );
+        let (ok, detail) = ipv6_check(&st.settings, Host::detect(), platform::ipv6_enabled());
+        add("IPv6", ok, detail);
     }
     #[cfg(target_os = "linux")]
     if fs::read_to_string("/etc/resolv.conf").is_ok_and(|s| s.contains("127.0.0.53")) {

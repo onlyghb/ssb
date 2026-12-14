@@ -91,18 +91,15 @@ impl Operation {
     fn apply(&self, a: &mut App) -> Result<String> {
         let _guard = a.lock()?;
         let message = match self {
-            Self::Toggle => if core::running(&a.dirs).is_some() {
-                a.stop()?;
-                "已停止"
-            } else {
-                a.start()?;
-                "已启动"
+            Self::Toggle => {
+                if core::running(&a.dirs).is_some() {
+                    a.stop()?;
+                    "已停止".into()
+                } else {
+                    with_warning("已启动", &a.start()?)
+                }
             }
-            .into(),
-            Self::Restart => {
-                a.restart()?;
-                "已重启".into()
-            }
+            Self::Restart => with_warning("已重启", &a.restart()?),
             Self::Install => a.install()?,
             Self::Select(tag) => {
                 a.select_node(tag)?;
@@ -177,17 +174,16 @@ impl Operation {
             }
         };
         if self.changes_config() {
-            let warning = a.generate()?;
-            return Ok(format!(
-                "{message}{}",
-                if warning.is_empty() {
-                    String::new()
-                } else {
-                    format!("；警告: {warning}")
-                }
-            ));
+            return Ok(with_warning(&message, &a.generate()?));
         }
         Ok(message)
+    }
+}
+fn with_warning(message: &str, warning: &str) -> String {
+    if warning.is_empty() {
+        message.into()
+    } else {
+        format!("{message}；警告: {warning}")
     }
 }
 struct Finished {
@@ -327,7 +323,8 @@ fn setting_rows(a: &App) -> Vec<Row> {
         Row {
             key: "ipv6",
             label: "代理 / IPv6",
-            description: "auto 探测支持情况；on 接管 IPv6；off 阻断 IPv6；TUN 始终启用严格路由",
+            description:
+                "auto 探测支持情况；on 接管 IPv6；off 阻断 IPv6；内核不支持阻断时，启动会给出警告",
             options: &["auto", "on", "off"],
         },
         Row {

@@ -1,9 +1,7 @@
 use base64::{engine::general_purpose as b64, Engine};
 use serde_json::{json, Value};
-#[cfg(target_os = "linux")]
-use ssb::platform;
 use ssb::{
-    link,
+    core, link, platform,
     profile::{self, Dirs, State},
     render, subscription,
 };
@@ -236,38 +234,69 @@ fn config_capabilities_matrix_covers_ipv6_modes_dashboard_and_routes() {
     }
 }
 #[test]
-fn strict_route_drops_ipv6_block_only_when_linux_kernel_lacks_ipv6() {
+fn strict_route_and_the_ipv6_warning_follow_the_kernel() {
+    use platform::Ipv6Kernel::{Absent, Full, NoRules};
     let tmp = tempfile::tempdir().unwrap();
     let d = Dirs::new(tmp.path()).unwrap();
     let mut st = State::default();
     st.manual_nodes
         .push(link::parse("trojan://p@proxy.test:443#test").unwrap());
-    for ipv6 in ["auto", "on", "off"] {
-        st.settings.ipv6 = ipv6.into();
-        for auto_redirect in [false, true] {
-            st.settings.auto_redirect = auto_redirect;
-            for (ipv6_absent, linux) in [(true, true), (false, true), (true, false)] {
-                let host = render::Host {
-                    ipv6: false,
-                    ipv6_absent,
-                    linux,
-                };
+    for (ipv6_kernel, auto_redirect, strict, warns) in [
+        (Full, false, true, false),
+        (Full, true, true, false),
+        // Starts, but cannot block IPv6 unless nftables does it.
+        (NoRules, false, false, true),
+        (NoRules, true, true, false),
+        // No IPv6 traffic exists.
+        (Absent, false, false, false),
+        (Absent, true, false, false),
+    ] {
+        st.settings.auto_redirect = auto_redirect;
+        for linux in [true, false] {
+            let host = render::Host {
+                ipv6: false,
+                ipv6_kernel,
+                linux,
+            };
+            let case = format!("{host:?} auto_redirect={auto_redirect}");
+            for ipv6 in ["auto", "off"] {
+                st.settings.ipv6 = ipv6.into();
                 let cfg = render::build_host(&st, &d, host).unwrap();
                 let tun = &cfg["inbounds"][0];
                 assert_eq!(tun["type"], "tun");
-                // "on" keeps an IPv6 TUN address, which fails visibly instead.
-                let strict = ipv6 == "on" || !(ipv6_absent && linux);
-                assert_eq!(tun["strict_route"], strict, "{ipv6} {host:?}");
-                if ipv6 != "on" {
-                    assert_eq!(tun["address"], json!(["10.255.0.1/30"]));
-                    assert_eq!(
-                        cfg["route"]["rules"][0],
-                        json!({"ip_version":6,"action":"reject"})
-                    );
-                }
+                assert_eq!(tun["strict_route"], strict || !linux, "{ipv6} {case}");
+                assert_eq!(tun["address"], json!(["10.255.0.1/30"]));
+                assert_eq!(
+                    cfg["route"]["rules"][0],
+                    json!({"ip_version":6,"action":"reject"})
+                );
+                let warning = core::ipv6_warning(&st.settings, host, true);
+                assert_eq!(warning.is_some(), warns && linux, "{ipv6} {case}");
+                let (ok, detail) = core::ipv6_check(&st.settings, host, true);
+                assert_eq!(ok, warning.is_none(), "{ipv6} {case}");
+                assert_eq!(detail == warning.unwrap_or_default(), !ok, "{ipv6} {case}");
+                // Switching IPv6 off silences the warning.
+                assert_eq!(core::ipv6_warning(&st.settings, host, false), None);
+                assert!(core::ipv6_check(&st.settings, host, false).0);
             }
+            // "on" keeps an IPv6 TUN address, which fails visibly instead.
+            st.settings.ipv6 = "on".into();
+            let cfg = render::build_host(&st, &d, host).unwrap();
+            assert_eq!(cfg["inbounds"][0]["strict_route"], true, "on {case}");
+            assert_eq!(core::ipv6_warning(&st.settings, host, true), None);
+            assert!(!core::ipv6_check(&st.settings, host, true).0, "on {case}");
         }
     }
+    // Without a TUN nothing promises to capture the host's traffic.
+    st.settings.ipv6 = "auto".into();
+    st.settings.auto_redirect = false;
+    st.settings.tun_enabled = false;
+    let host = render::Host {
+        ipv6: false,
+        ipv6_kernel: NoRules,
+        linux: true,
+    };
+    assert_eq!(core::ipv6_warning(&st.settings, host, true), None);
 }
 #[test]
 fn insecure_and_plaintext_nodes_are_reported() {
@@ -476,6 +505,25 @@ fn ipv6_probe_handles_kernel_done_errors() {
     assert_eq!(platform::probe_result(2, &(-libc::EPERM).to_ne_bytes()), -1);
     assert_eq!(platform::probe_result(2, &[]), -1);
     assert_ne!(platform::ipv6_rule_supported(), -1, "本地 netlink 探测失败");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn ipv6_is_on_only_with_an_address_that_may_carry_traffic() {
+    let on = |entries: &[(&str, &str)]| {
+        let table: String = entries
+            .iter()
+            .map(|(scope, name)| {
+                format!("fe800000000000000000000000000001 02 40 {scope} 80 {name:>8}\n")
+            })
+            .collect();
+        platform::ipv6_addresses_usable(&table, |name| name == "eth0")
+    };
+    let (global, link, host) = ("00", "20", "10");
+    assert!(!on(&[])); // sysctl disable_ipv6=1 on every interface.
+                       // NetworkManager switched off the uplink; virtual interfaces keep theirs.
+    assert!(!on(&[(host, "lo"), (link, "docker0"), (link, "tun0")]));
+    assert!(on(&[(host, "lo"), (link, "eth0")]));
+    assert!(on(&[(host, "lo"), (global, "br0")]));
 }
 
 #[test]
