@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use tempfile::NamedTempFile;
 
 /// Maps a `sing-box check` failure to the node it names, with the core's
 /// reason. Decode errors read `outbounds[N].field: …`, initialization errors
@@ -49,6 +50,14 @@ fn describe_skipped(skipped: &[(String, String)]) -> String {
         text.push_str(&format!(" 等 {} 个", skipped.len()));
     }
     text
+}
+
+/// A config the core accepted, not yet installed.
+struct CheckedConfig {
+    file: NamedTempFile,
+    warnings: String,
+    /// The nodes it leaves out, with the core's reason.
+    skipped: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -101,11 +110,10 @@ impl App {
     pub fn save(&self) -> Result<()> {
         self.state.save(&self.dirs)
     }
-    /// Renders, checks with the core and installs config.json. A node the core
-    /// rejects (unknown transport, unsupported plugin, refused outbound type)
-    /// is left out and reported rather than failing the whole configuration;
-    /// the left-out nodes are recorded for `status` and the TUI.
-    pub fn generate(&self) -> Result<String> {
+    /// Renders a config and checks it with `bin`. A node the core rejects
+    /// (unknown transport, unsupported plugin, refused outbound type) is left
+    /// out rather than failing the whole configuration.
+    fn check_config(&self, bin: &Result<PathBuf>) -> Result<CheckedConfig> {
         let host = render::Host::detect();
         let nodes = self.state.all_nodes();
         let mut skipped: Vec<(String, String)> = nodes
@@ -116,10 +124,9 @@ impl App {
             })
             .collect();
         let mut exclude: HashSet<String> = skipped.iter().map(|(tag, _)| tag.clone()).collect();
-        let bin = core::locate(&self.dirs, &self.state.settings);
         self.dirs.ensure()?;
         // One check per rejected node: the core reports only its first error.
-        let (tmp, check) = loop {
+        let (file, warnings) = loop {
             let config = render::build_filtered(&self.state, &self.dirs, host, &exclude)?;
             let mut tmp = tempfile::Builder::new()
                 .prefix("config-")
@@ -129,7 +136,7 @@ impl App {
             bytes.push(b'\n');
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
-            let bin = match &bin {
+            let bin = match bin {
                 Ok(bin) => bin,
                 Err(e) => break (tmp, format!("未找到 sing-box，本次跳过配置校验（{e}）")),
             };
@@ -149,7 +156,22 @@ impl App {
                 describe_skipped(&skipped)
             );
         }
-        let mut notes = vec![check];
+        Ok(CheckedConfig {
+            file,
+            warnings,
+            skipped,
+        })
+    }
+    /// Renders, checks with the core and installs config.json. Nodes the core
+    /// rejects are reported, and recorded for `status` and the TUI.
+    pub fn generate(&self) -> Result<String> {
+        let bin = core::locate(&self.dirs, &self.state.settings);
+        let CheckedConfig {
+            file,
+            warnings,
+            skipped,
+        } = self.check_config(&bin)?;
+        let mut notes = vec![warnings];
         if !skipped.is_empty() {
             notes.push(format!(
                 "已跳过 {} 个内核无法加载的节点：{}",
@@ -170,7 +192,7 @@ impl App {
             crate::profile::atomic_write(&self.dirs.backup(), &old, false)?;
         }
         self.save()?; // persist the API secret even on a first `gen`
-        tmp.persist(self.dirs.config())
+        file.persist(self.dirs.config())
             .map_err(|e| e.error)
             .context("替换 config.json 失败，旧配置仍保留在 .bak")?;
         // Informational only (status, TUI): config.json above is what runs.
@@ -333,19 +355,85 @@ impl App {
         self.state.subscriptions.remove(index);
         self.save()
     }
+    /// Downloads the latest stable core into data/, or updates the one there.
     pub fn install(&self) -> Result<String> {
-        if self.dirs.binary().exists() {
-            return Ok(format!(
-                "{} 已存在（如需更新请删除后重新下载）",
-                self.dirs.binary().display()
-            ));
+        // A file that cannot report its version is broken: nothing to preserve.
+        let installed = core::version_number(&self.dirs.binary()).ok();
+        self.install_latest(installed.as_deref())
+            .context(if installed.is_some() {
+                "更新 sing-box 失败，已保留原内核"
+            } else {
+                "下载 sing-box 失败；可自行把内核复制到 data/ 或配置镜像前缀"
+            })
+    }
+    fn install_latest(&self, installed: Option<&str>) -> Result<String> {
+        let release = core::latest_release()?;
+        let latest = &release.version;
+        match installed {
+            Some(version) if version == latest => {
+                return Ok(format!("sing-box {version} 已是官方最新稳定版"))
+            }
+            Some(version) if !core::outdated(version, latest) => {
+                return Ok(format!(
+                    "已安装的 sing-box {version} 比官方最新稳定版 {latest} 新，未更改"
+                ))
+            }
+            _ => {}
         }
-        let version = core::download(&self.dirs, &self.state.settings.mirror_prefix)
-            .context("下载 sing-box 失败；可自行把内核复制到 data/ 或配置镜像前缀")?;
-        Ok(format!(
-            "已下载 sing-box {version} → {}",
-            self.dirs.binary().display()
-        ))
+        if cfg!(windows) && core::running(&self.dirs).is_some() {
+            bail!("sing-box 正在运行，Windows 不允许替换它的文件；请先停止内核");
+        }
+        let archive = core::download(&release, &self.state.settings.mirror_prefix)?;
+        self.place_core(&archive, cfg!(windows), installed)
+    }
+    /// Moves the core from a release archive into data/. One that replaces a
+    /// working core must run and accept the current config first. On Unix a
+    /// running core keeps its old file until it restarts.
+    pub fn place_core(&self, archive: &[u8], zip: bool, installed: Option<&str>) -> Result<String> {
+        self.dirs.ensure()?;
+        // Within data/, where moving a file into place is an atomic rename.
+        let staging = tempfile::Builder::new()
+            .prefix("core-")
+            .tempdir_in(self.dirs.data())?;
+        let staged = Dirs::new(staging.path())?;
+        core::extract_archive(&staged, archive, zip)?;
+        let version = core::version_number(&staged.binary()).context("下载的内核无法运行")?;
+        if installed.is_some() {
+            self.check_config(&Ok(staged.binary())).with_context(|| {
+                format!("sing-box {version} 不接受当前配置，可能需要先更新 ssb")
+            })?;
+        }
+        let bin = self.dirs.binary();
+        let privileged = platform::has_tun_privilege(&bin);
+        let replace = |from: PathBuf, to: PathBuf| {
+            fs::rename(from, &to).with_context(|| format!("替换 {} 失败", to.display()))
+        };
+        // The executable before its DLLs: if it is locked, nothing has changed.
+        replace(staged.binary(), bin.clone())?;
+        for entry in fs::read_dir(staged.data())? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                replace(entry.path(), self.dirs.data().join(entry.file_name()))?;
+            }
+        }
+        let mut message = match installed {
+            Some(old) => format!("已更新 sing-box {old} → {version}"),
+            None => format!("已下载 sing-box {version} → {}", bin.display()),
+        };
+        let settings = &self.state.settings;
+        if core::locate(&self.dirs, settings).ok().as_ref() != Some(&bin) {
+            message.push_str(&format!(
+                "；但设置里指定了 sing-box 路径 {}，启动时仍用它",
+                settings.singbox_path
+            ));
+        } else if core::running(&self.dirs).is_some() {
+            message.push_str("；重启 sing-box 后生效");
+        }
+        // File capabilities belong to the replaced file.
+        if settings.tun_enabled && privileged && !platform::has_tun_privilege(&bin) {
+            message.push_str(&format!("；{}", platform::privilege_hint(&bin)));
+        }
+        Ok(message)
     }
     pub fn ensure_binary(&self) -> Result<PathBuf> {
         match core::locate(&self.dirs, &self.state.settings) {

@@ -38,6 +38,11 @@ pub fn process_info(pid: u32) -> Option<ProcessInfo> {
         return None;
     }
     let image = std::fs::read_link(format!("{root}/exe")).ok()?;
+    // Linux adds this once an update has replaced the file of a running core.
+    let image = match image.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(original) => original.into(),
+        None => image,
+    };
     let bytes = std::fs::read(format!("{root}/cmdline")).ok()?;
     let args = bytes
         .split(|b| *b == 0)

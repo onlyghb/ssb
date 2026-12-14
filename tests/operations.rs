@@ -266,6 +266,123 @@ fn fake_core(a: &mut App, script: &str) -> std::path::PathBuf {
     a.state.settings.singbox_path = bin.to_string_lossy().into();
     bin
 }
+#[test]
+fn only_older_cores_are_updated() {
+    for (installed, latest, outdated) in [
+        ("1.14.3", "1.14.9", true),
+        ("1.14.9", "1.14.10", true),
+        ("1.14.9", "1.14.9", false),
+        ("1.14.9-rc.1", "1.14.9", true),
+        ("1.15.0-beta.1", "1.14.9", false), // Never downgrade.
+        ("unknown", "1.14.9", true),
+    ] {
+        assert_eq!(
+            core::outdated(installed, latest),
+            outdated,
+            "{installed} → {latest}"
+        );
+    }
+}
+/// A release archive whose sing-box is `script`.
+#[cfg(unix)]
+fn core_archive(script: &str) -> Vec<u8> {
+    let gzip = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+    let mut archive = tar::Builder::new(gzip);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(script.len() as u64);
+    header.set_mode(0o755);
+    archive
+        .append_data(&mut header, "sing-box-2.0.0/sing-box", script.as_bytes())
+        .unwrap();
+    archive.into_inner().unwrap().finish().unwrap()
+}
+#[cfg(unix)]
+#[test]
+fn a_new_core_replaces_a_working_one_only_if_it_runs_and_accepts_the_config() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.add_nodes("trojan://p@proxy.test:443#test").unwrap();
+    let old = "#!/bin/sh\necho 'sing-box version 1.0.0'\n";
+    profile::atomic_write(&a.dirs.binary(), old.as_bytes(), true).unwrap();
+    let installed = || std::fs::read_to_string(a.dirs.binary()).unwrap();
+
+    let broken = "#!/bin/sh\nexit 1\n";
+    let rejecting = "#!/bin/sh\n[ \"$1\" = check ] && { echo 'FATAL unknown field' >&2; exit 1; }\necho 'sing-box version 2.0.0'\n";
+    for (script, reason) in [(broken, "无法运行"), (rejecting, "unknown field")] {
+        let error = a
+            .place_core(&core_archive(script), false, Some("1.0.0"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+        assert_eq!(installed(), old);
+    }
+
+    let new = "#!/bin/sh\necho 'sing-box version 2.0.0'\n";
+    let message = a
+        .place_core(&core_archive(new), false, Some("1.0.0"))
+        .unwrap();
+    assert_eq!(message, "已更新 sing-box 1.0.0 → 2.0.0");
+    assert_eq!(installed(), new);
+
+    // With nothing to preserve, the config does not hold up an installation.
+    std::fs::remove_file(a.dirs.binary()).unwrap();
+    let message = a.place_core(&core_archive(rejecting), false, None).unwrap();
+    assert!(message.starts_with("已下载 sing-box 2.0.0"), "{message}");
+    assert_eq!(installed(), rejecting);
+
+    // A configured path stays in charge, and no temporary files remain.
+    a.state.settings.singbox_path = "/bin/sh".into();
+    let message = a
+        .place_core(&core_archive(new), false, Some("1.0.0"))
+        .unwrap();
+    assert!(message.ends_with("路径 /bin/sh，启动时仍用它"), "{message}");
+    let mut left: Vec<_> = std::fs::read_dir(a.dirs.data())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["dashboard", "sing-box", "state.json"]);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn a_core_updated_while_running_is_still_recognised() {
+    use std::os::unix::process::CommandExt;
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let a = App::open(tmp.path()).unwrap();
+    a.dirs.ensure().unwrap();
+    let bin = a.dirs.binary();
+    std::fs::copy("/bin/sleep", &bin).unwrap();
+    let mut child = std::process::Command::new(&bin)
+        .arg0("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    record_running(&a, child.id());
+    let before = core::running(&a.dirs);
+    let archive = core_archive("#!/bin/sh\necho 'sing-box version 2.0.0'\n");
+    let message = a.place_core(&archive, false, Some("1.0.0"));
+    let after = core::running(&a.dirs);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(before, Some(child.id()));
+    assert_eq!(after, before, "the running core was lost track of");
+    assert!(message.unwrap().ends_with("重启 sing-box 后生效"));
+}
+/// Records `pid` the way `core::start` does.
+#[cfg(target_os = "linux")]
+fn record_running(a: &App, pid: u32) {
+    let info = ssb::platform::process_info(pid).unwrap();
+    std::fs::write(a.dirs.pid(), pid.to_string()).unwrap();
+    std::fs::write(
+        a.dirs.base.join("run/sing-box.process.json"),
+        serde_json::to_vec(
+            &serde_json::json!({"pid":pid,"identity":info.identity,"image":info.image}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+}
 #[cfg(unix)]
 #[test]
 fn generation_checks_before_replacing_and_keeps_backup_on_failure() {
@@ -408,16 +525,7 @@ fn empty_node_restart_preserves_the_existing_core() {
         .arg("30")
         .spawn()
         .unwrap();
-    let info = ssb::platform::process_info(child.id()).unwrap();
-    std::fs::write(a.dirs.pid(), child.id().to_string()).unwrap();
-    std::fs::write(
-        a.dirs.base.join("run/sing-box.process.json"),
-        serde_json::to_vec(
-            &serde_json::json!({"pid":child.id(),"identity":info.identity,"image":info.image}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    record_running(&a, child.id());
     let was_running = core::running(&a.dirs) == Some(child.id());
     let result = a.restart();
     let survived = child.try_wait().unwrap().is_none();

@@ -45,7 +45,7 @@ ssb nodes | nodes rm <tag>      列出节点或删除手动节点
 ssb select <tag>               切换出口
 ssb start | stop | restart     启停内核
 ssb status | logs [-f]         状态与日志
-ssb install                    下载最新稳定版内核
+ssb install                    下载内核，或更新到官方最新稳定版
 ssb gen                        生成并校验配置
 ssb settings [set <键> <值>]    查看或修改设置
 ssb dashboard                  面板地址与密钥
@@ -65,7 +65,7 @@ ssb run-core                   前台运行内核
 - 网页面板：`ssb settings set dashboard_off false`，重启后用 `ssb dashboard` 查看地址和密钥。
 - `gen` 和 `doctor` 会提示未加密的节点、明文订阅、对外监听的 API 等风险。
 
-数据目录默认为可执行文件所在目录，可用 `--dir` 或 `SSB_DIR` 指定；升级时替换可执行文件、保留 `data/`。`data/state.json` 含节点凭据、订阅地址和 API 密钥，请妥善保管。
+数据目录默认为可执行文件所在目录，可用 `--dir` 或 `SSB_DIR` 指定；升级时替换可执行文件、保留 `data/`，内核用 `ssb install` 更新。`data/state.json` 含节点凭据、订阅地址和 API 密钥，请妥善保管。
 
 ## 从源码构建
 

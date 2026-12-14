@@ -102,6 +102,28 @@ pub fn version(bin: &Path) -> Result<String> {
         .trim()
         .into())
 }
+/// The bare version a core reports, such as `1.14.9`.
+pub fn version_number(bin: &Path) -> Result<String> {
+    let text = version(bin)?;
+    let number = text.split_whitespace().last().context("内核没有报告版本")?;
+    Ok(number.into())
+}
+/// Whether `installed` is older than `latest`. A pre-release comes before its
+/// release; a version that cannot be read counts as old.
+pub fn outdated(installed: &str, latest: &str) -> bool {
+    let key = |version: &str| {
+        let (number, stable) = match version.split_once('-') {
+            Some((number, _)) => (number, false),
+            None => (version, true),
+        };
+        let parts: Option<Vec<u32>> = number.split('.').map(|p| p.parse().ok()).collect();
+        parts.map(|parts| (parts, stable))
+    };
+    match (key(installed), key(latest)) {
+        (Some(installed), Some(latest)) => installed < latest,
+        _ => true,
+    }
+}
 pub fn check(bin: &Path, config: &Path) -> Result<String> {
     let mut cmd = Command::new(bin);
     cmd.args(["check", "-c"]).arg(config);
@@ -179,14 +201,21 @@ pub fn verify_digest(bytes: &[u8], digest: Option<&str>, mirror: &str) -> Result
     }
     Ok(())
 }
-pub fn download(d: &Dirs, mirror: &str) -> Result<String> {
-    d.ensure()?;
-    let client = Client::builder()
+fn github() -> Result<Client> {
+    Ok(Client::builder()
         .timeout(Duration::from_secs(600))
         .user_agent("ssb-rust")
         .redirect(redirect_policy())
-        .build()?;
-    let release: Value = client
+        .build()?)
+}
+/// The latest stable sing-box release, as built for this platform.
+pub struct Release {
+    pub version: String,
+    url: String,
+    digest: Option<String>,
+}
+pub fn latest_release() -> Result<Release> {
+    let release: Value = github()?
         .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .send()?
@@ -205,8 +234,16 @@ pub fn download(d: &Dirs, mirror: &str) -> Result<String> {
     let url = asset["browser_download_url"]
         .as_str()
         .context("GitHub release 资产缺少下载地址")?;
-    let resp = client
-        .get(format!("{mirror}{url}"))
+    Ok(Release {
+        version: tag.trim_start_matches('v').into(),
+        url: url.into(),
+        digest: asset["digest"].as_str().map(String::from),
+    })
+}
+/// Downloads the archive of a release and checks its digest.
+pub fn download(release: &Release, mirror: &str) -> Result<Vec<u8>> {
+    let resp = github()?
+        .get(format!("{mirror}{}", release.url))
         .send()?
         .error_for_status()?;
     let mut bytes = vec![];
@@ -214,9 +251,8 @@ pub fn download(d: &Dirs, mirror: &str) -> Result<String> {
     if bytes.len() > 256 << 20 {
         bail!("内核压缩包超过 256 MiB 限制");
     }
-    verify_digest(&bytes, asset["digest"].as_str(), mirror)?;
-    extract_archive(d, &bytes, suffix.ends_with(".zip"))?;
-    Ok(tag.into())
+    verify_digest(&bytes, release.digest.as_deref(), mirror)?;
+    Ok(bytes)
 }
 pub fn extract_archive(d: &Dirs, bytes: &[u8], zip: bool) -> Result<()> {
     d.ensure()?;

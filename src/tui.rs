@@ -29,7 +29,7 @@ use std::{
 };
 
 const ACCENT: Color = Color::Cyan;
-const HELP: &str = "全局\n  1–4 / Tab / h l     切换状态、订阅、节点、设置\n  j k / ↑ ↓          移动光标；状态页翻日志\n  PgUp PgDn / Home End   翻页 / 首尾\n  /                  搜索当前列表；Enter 保留；Esc 清除筛选\n  s                  启动或停止 sing-box\n  r                  校验配置并重启应用\n  g                  生成并校验配置\n  q / Ctrl-C         退出，sing-box 继续在后台运行\n\n状态页：i 下载内核\n订阅页：a 添加 URL [名称]；Enter/u 更新；U 全部更新；x/Delete 删除\n节点页：a 添加链接；Enter/空格 立即切换出口；t 测试真延迟；x/Delete 删除手动节点\n设置页：Enter/空格 轮转；e 编辑原始值；Backspace 反向轮转\n\n文本编辑：支持粘贴、方向键、Home/End；Ctrl-U 清空；Esc 取消\n设置或节点变更会自动保存和校验配置；运行中按 r 使改动生效\n宽屏右侧显示详情；窄屏在列表下方显示\n\n按 ? / Esc / Enter 返回";
+const HELP: &str = "全局\n  1–4 / Tab / h l     切换状态、订阅、节点、设置\n  j k / ↑ ↓          移动光标；状态页翻日志\n  PgUp PgDn / Home End   翻页 / 首尾\n  /                  搜索当前列表；Enter 保留；Esc 清除筛选\n  s                  启动或停止 sing-box\n  r                  校验配置并重启应用\n  g                  生成并校验配置\n  q / Ctrl-C         退出，sing-box 继续在后台运行\n\n状态页：i 下载或更新内核\n订阅页：a 添加 URL [名称]；Enter/u 更新；U 全部更新；x/Delete 删除\n节点页：a 添加链接；Enter/空格 立即切换出口；t 测试真延迟；x/Delete 删除手动节点\n设置页：Enter/空格 轮转；e 编辑原始值；Backspace 反向轮转\n\n文本编辑：支持粘贴、方向键、Home/End；Ctrl-U 清空；Esc 取消\n设置或节点变更会自动保存和校验配置；运行中按 r 使改动生效\n宽屏右侧显示详情；窄屏在列表下方显示\n\n按 ? / Esc / Enter 返回";
 
 struct TerminalGuard;
 impl Drop for TerminalGuard {
@@ -77,7 +77,7 @@ impl Operation {
             Self::Toggle => "启停内核",
             Self::Restart => "应用配置并重启",
             Self::Generate => "生成配置",
-            Self::Install => "下载内核",
+            Self::Install => "下载或更新内核",
             Self::AddNodes(_) => "添加节点",
             Self::AddSub(..) => "添加订阅",
             Self::UpdateSub(_) => "更新订阅",
@@ -1310,7 +1310,7 @@ impl Ui {
                 })
                 .collect();
             f.render_widget(
-                Paragraph::new(text).block(panel(" 日志 · i 下载内核 · j/k 翻日志 ")),
+                Paragraph::new(text).block(panel(" 日志 · i 下载/更新内核 · j/k 翻日志 ")),
                 areas[1],
             );
         } else {

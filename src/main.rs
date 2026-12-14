@@ -27,7 +27,7 @@ fn usage() {
   sub rm <名称> | ls    删除 / 列出订阅\n\
   nodes [rm <tag>]      列出 / 删除手动节点\n\
   gen                   生成 config.json，并用 sing-box check 校验\n\
-  install               下载 sing-box 到 data/\n\
+  install               下载 sing-box 到 data/，已有时更新到最新稳定版\n\
   start|stop|restart    启停后台内核\n\
   run-core              前台运行（Docker / 调试）\n\
   status                运行状态\n\
@@ -200,10 +200,7 @@ fn run() -> Result<()> {
             }
         }
         "gen" => regen(&a)?,
-        "install" => {
-            println!("{}", a.install()?);
-            println!("版本: {}", core::version(&a.dirs.binary())?);
-        }
+        "install" => println!("{}", a.install()?),
         "start" => {
             print_warning(&a.start()?);
             println!("已启动");
