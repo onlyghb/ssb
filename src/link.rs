@@ -418,14 +418,12 @@ pub fn nonempty(s: String, default: &str) -> String {
     }
 }
 
-/// Why an outbound exposes traffic to on-path observers, if it does: TLS
-/// certificate checks disabled, or no transport encryption at all.
-pub fn risk(o: &Value) -> Option<&'static str> {
+/// Whether an outbound has no transport encryption at all, exposing its traffic
+/// to on-path observers. Disabled certificate checks are deliberately not
+/// reported: many providers require them, so the reminder never goes away.
+pub fn unencrypted(o: &Value) -> bool {
     let tls = o["tls"]["enabled"] == true;
-    if tls && o["tls"]["insecure"] == true {
-        return Some("未校验 TLS 证书，可被中间人截获");
-    }
-    let plain = match string(o, "type").as_str() {
+    match string(o, "type").as_str() {
         "vless" | "trojan" | "socks" | "http" => !tls,
         "vmess" => !tls && matches!(string(o, "security").as_str(), "none" | "zero"),
         "shadowsocks" => {
@@ -433,8 +431,7 @@ pub fn risk(o: &Value) -> Option<&'static str> {
                 && !string(o, "plugin_opts").split(';').any(|p| p == "tls")
         }
         _ => false,
-    };
-    plain.then_some("未加密，内容与目标对链路可见")
+    }
 }
 
 /// Outbound types accepted from untrusted input (sing-box JSON subscriptions,

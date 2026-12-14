@@ -63,7 +63,7 @@ ssb run-core                   前台运行内核
 - 内核无法加载的节点（如不支持的传输或插件）会被跳过，不影响其余节点；`status`、节点页会标出原因。sing-box JSON 订阅只导入代理协议出站，并去掉引用本机文件的字段。
 - 规则集默认从 jsDelivr 下载，可改用 GitHub 源或 `https://` 镜像；经镜像下载的内核按 SHA-256 校验。
 - 网页面板：`ssb settings set dashboard_off false`，重启后用 `ssb dashboard` 查看地址和密钥。
-- `gen` 和 `doctor` 会提示未校验证书或未加密的节点、明文订阅、对外监听的 API 等风险。
+- `gen` 和 `doctor` 会提示未加密的节点、明文订阅、对外监听的 API 等风险。
 
 数据目录默认为可执行文件所在目录，可用 `--dir` 或 `SSB_DIR` 指定；升级时替换可执行文件、保留 `data/`。`data/state.json` 含节点凭据、订阅地址和 API 密钥，请妥善保管。
 

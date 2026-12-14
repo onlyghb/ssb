@@ -142,6 +142,7 @@ fn clash_subscription_supports_all_protocols_and_skips_unknown() {
         "cdn.test"
     );
     assert_eq!(r.nodes[1].outbound["transport"]["service_name"], "service");
+    assert_eq!(r.nodes[3].outbound["tls"]["insecure"], true);
     assert_eq!(
         r.nodes[4].outbound["plugin_opts"],
         "obfs=http;obfs-host=obfs.test"
@@ -299,42 +300,41 @@ fn strict_route_and_the_ipv6_warning_follow_the_kernel() {
     assert_eq!(core::ipv6_warning(&st.settings, host, true), None);
 }
 #[test]
-fn insecure_and_plaintext_nodes_are_reported() {
-    let insecure = Some("未校验 TLS 证书，可被中间人截获");
-    let plain = Some("未加密，内容与目标对链路可见");
+fn only_nodes_without_encryption_are_reported() {
     for (raw, expected) in [
-        ("trojan://p@a.test:443?allowInsecure=1#t", insecure),
-        ("hy2://p@a.test:443?insecure=1#h", insecure),
-        ("vless://u@a.test:443?security=tls#v", None),
-        ("vless://u@a.test:443?security=reality&pbk=k&sid=1#r", None),
-        ("vless://u@a.test:80#bare", plain),
-        ("trojan://p@a.test:80?security=none#t", plain),
-        ("ss://none:p@a.test:8388#ss", plain),
-        ("ss://aes-128-gcm:p@a.test:8388#ss", None),
+        // Skipped certificate checks are the provider's choice: no reminder.
+        ("trojan://p@a.test:443?allowInsecure=1#t", false),
+        ("hy2://p@a.test:443?insecure=1#h", false),
+        ("vless://u@a.test:443?security=tls#v", false),
+        ("vless://u@a.test:443?security=reality&pbk=k&sid=1#r", false),
+        ("vless://u@a.test:80#bare", true),
+        ("trojan://p@a.test:80?security=none#t", true),
+        ("ss://none:p@a.test:8388#ss", true),
+        ("ss://aes-128-gcm:p@a.test:8388#ss", false),
     ] {
-        assert_eq!(link::risk(&node(raw)), expected, "{raw}");
+        assert_eq!(link::unencrypted(&node(raw)), expected, "{raw}");
     }
     let vmess = |extra: &str| {
         let json = format!(r#"{{"add":"a.test","port":"443","id":"u","ps":"m"{extra}}}"#);
         node(&format!("vmess://{}", b64::STANDARD.encode(json)))
     };
-    assert_eq!(link::risk(&vmess("")), None); // VMess encrypts by itself.
-    assert_eq!(link::risk(&vmess(r#","scy":"none""#)), plain);
-    assert_eq!(link::risk(&vmess(r#","scy":"none","tls":"tls""#)), None);
-    let clash = subscription::convert_clash(&json!({"name":"c","type":"trojan","server":"a.test","port":443,"password":"p","skip-cert-verify":true})).unwrap();
-    assert_eq!(link::risk(&clash.outbound), insecure);
-    assert_eq!(
-        link::risk(&json!({"type":"socks","server":"a.test","server_port":1080})),
-        plain
-    );
+    assert!(!link::unencrypted(&vmess(""))); // VMess encrypts by itself.
+    assert!(link::unencrypted(&vmess(r#","scy":"none""#)));
+    assert!(!link::unencrypted(&vmess(r#","scy":"none","tls":"tls""#)));
+    assert!(link::unencrypted(
+        &json!({"type":"socks","server":"a.test","server_port":1080})
+    ));
 }
 #[test]
 fn state_risks_cover_nodes_subscriptions_api_and_mirrors() {
     let mut st = State::default();
     assert!(st.risks().is_empty());
+    st.manual_nodes
+        .push(link::parse("trojan://p@a.test:443?insecure=1#unverified").unwrap());
+    assert!(st.risks().is_empty());
     for i in 0..4 {
         st.manual_nodes
-            .push(link::parse(&format!("trojan://p@a.test:443?insecure=1#n{i}")).unwrap());
+            .push(link::parse(&format!("vless://u@a.test:80#n{i}")).unwrap());
     }
     st.subscriptions.push(profile::Subscription {
         name: "plain".into(),
@@ -348,7 +348,7 @@ fn state_risks_cover_nodes_subscriptions_api_and_mirrors() {
     });
     let risks = st.risks();
     assert_eq!(risks.len(), 2, "{risks:?}");
-    assert!(risks[0].starts_with("4 个节点未校验 TLS 证书"));
+    assert!(risks[0].starts_with("4 个节点未加密"));
     assert!(risks[0].contains("n0、n1、n2 等"));
     assert!(risks[1].contains("订阅 plain 使用明文 HTTP"));
 

@@ -603,7 +603,7 @@ pub fn doctor(d: &Dirs, st: &State) -> Vec<CheckResult> {
         "安全",
         risks.is_empty(),
         if risks.is_empty() {
-            "未发现未加密/未校验证书的节点、明文订阅、对外 API 或镜像风险".into()
+            "未发现未加密的节点、明文订阅、对外 API 或镜像风险".into()
         } else {
             risks.join("；")
         },

@@ -219,26 +219,21 @@ impl State {
     /// Exposure the generated config cannot rule out. `gen` and `doctor`
     /// repeat these reminders until the cause is removed.
     pub fn risks(&self) -> Vec<String> {
-        let mut nodes: Vec<(&str, Vec<String>)> = vec![];
-        for n in self.all_nodes() {
-            if let Some(reason) = crate::link::risk(&n.outbound) {
-                match nodes.iter_mut().find(|(r, _)| *r == reason) {
-                    Some((_, tags)) => tags.push(n.tag),
-                    None => nodes.push((reason, vec![n.tag])),
-                }
-            }
-        }
-        let mut out: Vec<String> = nodes
+        let tags: Vec<String> = self
+            .all_nodes()
             .into_iter()
-            .map(|(reason, tags)| {
-                format!(
-                    "{} 个节点{reason}（{}{}）",
-                    tags.len(),
-                    tags[..tags.len().min(3)].join("、"),
-                    if tags.len() > 3 { " 等" } else { "" }
-                )
-            })
+            .filter(|n| crate::link::unencrypted(&n.outbound))
+            .map(|n| n.tag)
             .collect();
+        let mut out = vec![];
+        if !tags.is_empty() {
+            out.push(format!(
+                "{} 个节点未加密，内容与目标对链路可见（{}{}）",
+                tags.len(),
+                tags[..tags.len().min(3)].join("、"),
+                if tags.len() > 3 { " 等" } else { "" }
+            ));
+        }
         for s in &self.subscriptions {
             if url::Url::parse(&s.url).is_ok_and(|u| u.scheme() == "http") {
                 out.push(format!(
