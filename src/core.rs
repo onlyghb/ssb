@@ -204,7 +204,7 @@ pub fn verify_digest(bytes: &[u8], digest: Option<&str>, mirror: &str) -> Result
 fn github() -> Result<Client> {
     Ok(Client::builder()
         .timeout(Duration::from_secs(600))
-        .user_agent("ssb-rust")
+        .user_agent("ssb")
         .redirect(redirect_policy())
         .build()?)
 }

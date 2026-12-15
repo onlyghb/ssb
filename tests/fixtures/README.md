@@ -1,7 +1,8 @@
 # 原版对照样本
 
-`upstream.json` 由原 Go 程序实际运行产生，来源：
-[onlyghb/ssb @ 69147358600170b45e440a3aaf7dea0a965fa22d](https://github.com/onlyghb/ssb/tree/69147358600170b45e440a3aaf7dea0a965fa22d)。
+`upstream.json` 由原 Go 程序实际运行产生，来源：原 Go 版仓库
+`onlyghb/ssb` 的提交 `69147358600170b45e440a3aaf7dea0a965fa22d`（Go 版已停止维护并删除，
+仓库名现由本项目使用）。
 
 包含 11 个分享链接的 `link.Parse` 结果和 64 组 `render.Build` 配置。
 配置组合覆盖 IPv6 探测与 on/off 覆盖、rule/global、Dashboard、TUN、FakeIP、
