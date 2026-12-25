@@ -644,6 +644,23 @@ pub fn doctor(d: &Dirs, st: &State) -> Vec<CheckResult> {
             risks.join("；")
         },
     );
+    if !st.settings.custom_rulesets.is_empty() {
+        let summary = st
+            .settings
+            .custom_rulesets
+            .iter()
+            .map(|r| format!("{}→{}", r.short_name(), r.outbound))
+            .collect::<Vec<_>>()
+            .join("、");
+        add(
+            "自定义规则集",
+            true,
+            format!(
+                "{} 条（{summary}）；远程规则集无法校验内容，下载失败会阻止启动，请仅使用可信来源",
+                st.settings.custom_rulesets.len()
+            ),
+        );
+    }
     let mut ports = vec![("API 端口", st.settings.api_listen.clone())];
     if st.settings.mixed_enabled || !st.settings.tun_enabled {
         ports.push((

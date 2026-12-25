@@ -415,7 +415,7 @@ fn setting_rows(a: &App) -> Vec<Row> {
         Row {
             key: "advanced_routing",
             label: "高级 / 自定义分流",
-            description: "显示强制代理/直连域名设置，优先级高于内置中国规则",
+            description: "显示强制代理/直连域名和自定义规则集设置，优先级高于内置中国规则",
             options: &["true", "false"],
         },
     ];
@@ -436,11 +436,25 @@ fn setting_rows(a: &App) -> Vec<Row> {
                 description: "逗号/空格分隔；example.com 包含子域名；.cn 只匹配后缀",
                 options: &[],
             },
+            Row {
+                key: "custom_rulesets",
+                label: "高级 / 自定义规则集",
+                description: "高级功能（需了解 sing-box 配置并注意风险）：每条写“https://... <出口>”（出口可选 block / PROXY / direct），多条用逗号或换行分隔；自动转换 GitHub blob 链接，纯 IP 规则集跳过 DNS（非常规命名末尾加 ip）。推荐：github.com/DustinWin/ruleset_geodata（例：https://github.com/DustinWin/ruleset_geodata/blob/sing-box-ruleset/ads.srs block）",
+                options: &[],
+            },
         ]);
     }
     rows
 }
 fn setting_value(value: &Value, key: &str) -> String {
+    if key == "custom_rulesets" {
+        return serde_json::from_value::<Vec<profile::CustomRuleset>>(value[key].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.format_text())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     match &value[key] {
         Value::Array(a) => a
             .iter()
@@ -453,6 +467,19 @@ fn setting_value(value: &Value, key: &str) -> String {
 }
 
 fn setting_display(value: &Value, key: &str) -> String {
+    if key == "custom_rulesets" {
+        let list = serde_json::from_value::<Vec<profile::CustomRuleset>>(value[key].clone())
+            .unwrap_or_default();
+        if list.is_empty() {
+            return "（空）".into();
+        }
+        let summary = list
+            .iter()
+            .map(|r| format!("{} → {}", r.short_name(), r.outbound))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("{} 条 · {summary}", list.len());
+    }
     let raw = setting_value(value, key);
     match (key, raw.as_str()) {
         ("route_mode", "rule") => "规则分流 · rule".into(),
@@ -1147,6 +1174,7 @@ impl Ui {
                     "route_mode" | "custom_proxy" | "custom_direct" => {
                         "route.rules / route.final + dns.rules"
                     }
+                    "custom_rulesets" => "route.rule_set[] + route.rules / dns.rules",
                     "tun_enabled" => "inbounds[].type = tun",
                     "tun_address" => "inbounds[tun].address",
                     "auto_redirect" => "inbounds[tun].auto_redirect",
@@ -1164,17 +1192,36 @@ impl Ui {
                     "log_level" => "log.level",
                     _ => "ssb 管理设置",
                 };
-                let note = match r.key {
+                let note: String = match r.key {
                     "auto_redirect" | "tun_address" if !self.app.state.settings.tun_enabled => {
-                        "\n\n当前 TUN 已关闭，此项暂不生效。"
+                        "\n\n当前 TUN 已关闭，此项暂不生效。".into()
                     }
                     "mixed_enabled" if !self.app.state.settings.tun_enabled => {
-                        "\n\n当前 TUN 已关闭，mixed 入站仍会保留。"
+                        "\n\n当前 TUN 已关闭，mixed 入站仍会保留。".into()
                     }
                     "ruleset_source" if self.app.state.settings.route_mode == "global" => {
-                        "\n\n当前为 global 模式，不下载中国规则集。"
+                        "\n\n当前为 global 模式，不下载中国规则集。".into()
                     }
-                    _ => "",
+                    "custom_rulesets" if !compact => {
+                        let mut text = String::new();
+                        if !self.app.state.settings.custom_rulesets.is_empty() {
+                            text.push_str("\n\n已配置：");
+                            for rs in &self.app.state.settings.custom_rulesets {
+                                let scope = if rs.route_only || rs.looks_like_ip() {
+                                    "仅路由"
+                                } else {
+                                    "路由+DNS"
+                                };
+                                text.push_str(&format!(
+                                    "\n· [{} · {scope}] {}",
+                                    rs.outbound, rs.url
+                                ));
+                            }
+                        }
+                        text.push_str("\n\n风险提示：远程规则集无法校验内容，请仅使用可信来源；首次下载失败会阻止内核启动。GitHub 链接受限时可配置 mirror_prefix 或 download_detour=PROXY。");
+                        text
+                    }
+                    _ => String::new(),
                 };
                 if compact {
                     format!(
@@ -1898,5 +1945,32 @@ mod tests {
         assert!(rows
             .iter()
             .any(|r| r.contains(" auto ") && r.contains(" on ") && r.contains(" off ")));
+
+        ui.app.state.settings.advanced_routing = true;
+        profile::set_setting(
+            &mut ui.app.state.settings,
+            "custom_rulesets",
+            "https://github.com/DustinWin/ruleset_geodata/blob/sing-box-ruleset/ads.srs block",
+        )
+        .unwrap();
+        let setting_list = setting_rows(&ui.app);
+        let idx = setting_list
+            .iter()
+            .position(|r| r.key == "custom_rulesets")
+            .unwrap();
+        ui.cursor[3] = idx;
+        let detail = ui.details(false);
+        assert!(detail.contains("ads.srs"));
+        assert!(detail.contains("风险提示"));
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol()))
+                    .collect()
+            })
+            .collect();
+        assert!(rows.iter().any(|r| r.contains("ads.srs → block")));
     }
 }

@@ -619,3 +619,176 @@ fn unsupported_shadowsocks_plugins_are_refused_not_passed_through() {
     assert_eq!(r.nodes.len(), 1);
     assert!(r.warnings[0].starts_with("bad: sing-box 不支持插件 shadow-tls"));
 }
+
+#[test]
+fn custom_rulesets_parse_normalize_and_validate_transactionally() {
+    let mut s = profile::Settings::default();
+    let original = serde_json::to_value(&s).unwrap();
+    for bad in [
+        "http://example.com/ads.srs block",
+        "https://example.com/ads.srs",
+        "https://example.com/ads.srs invalid",
+        "https://github.com/DustinWin/ruleset_geodata block",
+        "https://user:pass@example.com/ads.srs block",
+        "https://example.com/ads.srs block, https://example.com/ads.srs PROXY",
+        "https://github.com/DustinWin/ruleset_geodata/blob/sing-box-ruleset/ads.srs block, https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset/ads.srs PROXY",
+    ] {
+        assert!(
+            profile::set_setting(&mut s, "custom_rulesets", bad).is_err(),
+            "{bad}"
+        );
+        assert_eq!(serde_json::to_value(&s).unwrap(), original);
+    }
+
+    profile::set_setting(
+        &mut s,
+        "custom_rulesets",
+        "https://github.com/DustinWin/ruleset_geodata/blob/sing-box-ruleset/ads.srs block,\n\
+         https://example.com/ai.json proxy; https://example.com/cn.srs direct\n\
+         https://example.com/custom-cidrs.srs reject ip",
+    )
+    .unwrap();
+    assert_eq!(s.custom_rulesets.len(), 4);
+    assert_eq!(
+        s.custom_rulesets[0].url,
+        "https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset/ads.srs"
+    );
+    assert_eq!(s.custom_rulesets[0].outbound, "block");
+    assert!(!s.custom_rulesets[0].route_only);
+    assert_eq!(s.custom_rulesets[0].format(), "binary");
+    assert_eq!(s.custom_rulesets[1].outbound, "PROXY");
+    assert_eq!(s.custom_rulesets[1].format(), "source");
+    assert_eq!(s.custom_rulesets[2].outbound, "direct");
+    assert_eq!(s.custom_rulesets[3].outbound, "block");
+    assert!(s.custom_rulesets[3].route_only);
+
+    // Whitespace-separated entries and clearing with empty string also work.
+    profile::set_setting(
+        &mut s,
+        "custom_rulesets",
+        "https://a.test/one.srs block https://b.test/two.srs PROXY",
+    )
+    .unwrap();
+    assert_eq!(s.custom_rulesets.len(), 2);
+    profile::set_setting(&mut s, "custom_rulesets", "   ").unwrap();
+    assert!(s.custom_rulesets.is_empty());
+}
+
+#[test]
+fn custom_rulesets_render_priority_dns_ip_skip_global_mode_and_mirror() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Dirs::new(tmp.path()).unwrap();
+    let mut st = State::default();
+    st.manual_nodes
+        .push(link::parse("trojan://p@proxy.test:443#test").unwrap());
+    let s = &mut st.settings;
+    s.custom_proxy = vec!["keep-proxy.test".into()];
+    s.custom_direct = vec!["keep-direct.test".into()];
+    profile::set_setting(
+        s,
+        "custom_rulesets",
+        "https://github.com/DustinWin/ruleset_geodata/blob/sing-box-ruleset/ads.srs block,\
+         https://example.com/ai.json PROXY,\
+         https://example.com/cn-extra.srs direct,\
+         https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset/telegramip.srs PROXY,\
+         https://example.com/office.srs direct ip",
+    )
+    .unwrap();
+
+    let cfg = render::build_for(&st, &d, false, true).unwrap();
+    // Rule-set definitions include all 5 custom rulesets + built-in geosite-cn and geoip-cn.
+    let rs = cfg["route"]["rule_set"].as_array().unwrap();
+    assert_eq!(rs.len(), 7);
+    assert_eq!(rs[0]["tag"], "custom-ads");
+    assert_eq!(rs[0]["format"], "binary");
+    assert_eq!(
+        rs[0]["url"],
+        "https://raw.githubusercontent.com/DustinWin/ruleset_geodata/sing-box-ruleset/ads.srs"
+    );
+    assert_eq!(rs[0]["http_client"], "http-download");
+    assert_eq!(rs[1]["tag"], "custom-ai");
+    assert_eq!(rs[1]["format"], "source");
+    assert_eq!(rs[3]["tag"], "custom-telegramip");
+    assert_eq!(rs[4]["tag"], "custom-office");
+
+    // Route rules: !v6 -> sniff -> hijack-dns -> private -> custom_proxy -> custom_direct -> 5 custom rulesets -> geosite-cn -> geoip-cn.
+    let route_rules = cfg["route"]["rules"].as_array().unwrap();
+    assert_eq!(route_rules[0], json!({"ip_version": 6, "action": "reject"}));
+    assert_eq!(route_rules[4]["domain"], json!(["keep-proxy.test"]));
+    assert_eq!(route_rules[5]["domain"], json!(["keep-direct.test"]));
+    assert_eq!(
+        route_rules[6],
+        json!({"rule_set": ["custom-ads"], "action": "reject"})
+    );
+    assert_eq!(
+        route_rules[7],
+        json!({"rule_set": ["custom-ai"], "outbound": "PROXY"})
+    );
+    assert_eq!(
+        route_rules[8],
+        json!({"rule_set": ["custom-cn-extra"], "outbound": "direct"})
+    );
+    assert_eq!(
+        route_rules[9],
+        json!({"rule_set": ["custom-telegramip"], "outbound": "PROXY"})
+    );
+    assert_eq!(
+        route_rules[10],
+        json!({"rule_set": ["custom-office"], "outbound": "direct"})
+    );
+    assert_eq!(
+        route_rules[11],
+        json!({"rule_set": ["geosite-cn"], "outbound": "direct"})
+    );
+
+    // DNS rules: AAAA reject -> custom_proxy (fakeip+proxy) -> custom_direct -> custom-ads (reject) ->
+    // custom-ai (fakeip+proxy) -> custom-cn-extra (dns-cn) -> geosite-cn -> fakeip catch-all.
+    // Both telegramip.srs (detected IP) and office.srs (explicit ip) are omitted from DNS rules.
+    let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+    assert_eq!(dns_rules[0]["action"], "predefined");
+    assert_eq!(
+        dns_rules[4],
+        json!({"rule_set": "custom-ads", "action": "reject"})
+    );
+    assert_eq!(
+        dns_rules[5],
+        json!({"rule_set": "custom-ai", "query_type": ["A"], "server": "dns-fakeip"})
+    );
+    assert_eq!(
+        dns_rules[6],
+        json!({"rule_set": "custom-ai", "server": "dns-proxy"})
+    );
+    assert_eq!(
+        dns_rules[7],
+        json!({"rule_set": "custom-cn-extra", "server": "dns-cn"})
+    );
+    assert_eq!(
+        dns_rules[8],
+        json!({"rule_set": "geosite-cn", "server": "dns-cn"})
+    );
+    assert!(!dns_rules
+        .iter()
+        .any(|r| r["rule_set"] == "custom-telegramip" || r["rule_set"] == "custom-office"));
+
+    // Mirror prefix applies only to GitHub URLs and triggers mirror risk in global mode too.
+    st.settings.route_mode = "global".into();
+    st.settings.dashboard_off = true;
+    st.settings.mirror_prefix = "https://mirror.test/".into();
+    assert!(st.settings.risks()[0].contains("规则集/面板无法校验"));
+    let cfg = render::build_for(&st, &d, true, true).unwrap();
+    assert!(cfg.get("http_clients").is_some());
+    let rs = cfg["route"]["rule_set"].as_array().unwrap();
+    assert_eq!(rs.len(), 5);
+    assert!(rs[0]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://mirror.test/https://raw.githubusercontent.com/"));
+    assert_eq!(rs[1]["url"], "https://example.com/ai.json");
+    assert!(render::ruleset_source(&st.settings).contains("5 条自定义"));
+
+    // Empty nodes still reject everything ahead of custom rulesets.
+    st.manual_nodes.clear();
+    let cfg = render::build_for(&st, &d, true, true).unwrap();
+    assert_eq!(cfg["route"]["rules"][0], json!({"action": "reject"}));
+    assert_eq!(cfg["dns"]["rules"][0], json!({"action": "reject"}));
+}

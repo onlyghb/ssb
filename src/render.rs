@@ -3,7 +3,7 @@
 use crate::{
     link,
     platform::{self, Ipv6Kernel},
-    profile::{split_listen, Dirs, Settings, State},
+    profile::{split_listen, CustomRuleset, Dirs, Settings, State},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -17,8 +17,24 @@ pub const RULESET_GITHUB: &str =
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/";
 
 pub fn ruleset_source(s: &Settings) -> String {
+    let custom = if s.custom_rulesets.is_empty() {
+        String::new()
+    } else {
+        format!(" + {} 条自定义", s.custom_rulesets.len())
+    };
     if s.route_mode == "global" {
-        return "global 模式不使用规则集".into();
+        if s.custom_rulesets.is_empty() {
+            return "global 模式不使用规则集".into();
+        }
+        return format!(
+            "global 模式{}（{}）",
+            custom,
+            if s.download_detour == "PROXY" {
+                "PROXY 出站"
+            } else {
+                "直连"
+            }
+        );
     }
     let mut text = if s.ruleset_source == "github" {
         "GitHub（raw.githubusercontent.com）"
@@ -34,7 +50,69 @@ pub fn ruleset_source(s: &Settings) -> String {
     } else {
         "，直连"
     });
+    text.push_str(&custom);
     text
+}
+
+struct RenderedRuleset {
+    tag: String,
+    url: String,
+    format: &'static str,
+    outbound: String,
+    dns_enabled: bool,
+}
+
+fn render_custom_rulesets(s: &Settings) -> Result<Vec<RenderedRuleset>> {
+    let mut used = HashSet::new();
+    let mut out = Vec::with_capacity(s.custom_rulesets.len());
+    for rs in &s.custom_rulesets {
+        let normalized = CustomRuleset::normalize_url(&rs.url)?;
+        let url = if !s.mirror_prefix.is_empty()
+            && (normalized.starts_with("https://raw.githubusercontent.com/")
+                || normalized.starts_with("https://github.com/"))
+        {
+            format!("{}{normalized}", s.mirror_prefix)
+        } else {
+            normalized
+        };
+        let short = rs.short_name();
+        let stem = short
+            .strip_suffix(".srs")
+            .or_else(|| short.strip_suffix(".json"))
+            .or_else(|| short.strip_suffix(".SRS"))
+            .or_else(|| short.strip_suffix(".JSON"))
+            .unwrap_or(&short);
+        let slug: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let base = if slug.is_empty() {
+            "custom-rs".to_owned()
+        } else {
+            format!("custom-{slug}")
+        };
+        let mut tag = base.clone();
+        let mut n = 2;
+        while !used.insert(tag.clone()) {
+            tag = format!("{base}-{n}");
+            n += 1;
+        }
+        out.push(RenderedRuleset {
+            tag,
+            url,
+            format: rs.format(),
+            outbound: rs.outbound.clone(),
+            dns_enabled: !rs.route_only && !rs.looks_like_ip(),
+        });
+    }
+    Ok(out)
 }
 fn custom_rule(domains: &[String], key: &str, value: &str) -> Value {
     let exact: Vec<&String> = domains.iter().filter(|d| !d.starts_with('.')).collect();
@@ -193,8 +271,26 @@ pub fn build_filtered(
             dns_rules.push(custom_rule(&s.custom_proxy, "server", "dns-proxy"));
         }
     }
+    let custom_rulesets = render_custom_rulesets(s)?;
     if !s.custom_direct.is_empty() {
         dns_rules.push(custom_rule(&s.custom_direct, "server", "dns-cn"));
+    }
+    for rs in custom_rulesets.iter().filter(|r| r.dns_enabled) {
+        match rs.outbound.as_str() {
+            "block" => dns_rules.push(json!({"rule_set": rs.tag, "action": "reject"})),
+            "direct" => dns_rules.push(json!({"rule_set": rs.tag, "server": "dns-cn"})),
+            "PROXY" => {
+                if s.fakeip {
+                    dns_rules.push(json!({
+                        "rule_set": rs.tag,
+                        "query_type": if v6 { json!(["A", "AAAA"]) } else { json!(["A"]) },
+                        "server": "dns-fakeip"
+                    }));
+                }
+                dns_rules.push(json!({"rule_set": rs.tag, "server": "dns-proxy"}));
+            }
+            _ => {}
+        }
     }
     if s.route_mode != "global" {
         dns_rules.push(json!({"rule_set":"geosite-cn","server":"dns-cn"}));
@@ -250,6 +346,23 @@ pub fn build_filtered(
     if !s.custom_direct.is_empty() {
         rules.push(custom_rule(&s.custom_direct, "outbound", "direct"));
     }
+    let mut rule_sets = vec![];
+    for rs in &custom_rulesets {
+        match rs.outbound.as_str() {
+            "block" => rules.push(json!({"rule_set": [rs.tag], "action": "reject"})),
+            "PROXY" => rules.push(json!({"rule_set": [rs.tag], "outbound": "PROXY"})),
+            "direct" => rules.push(json!({"rule_set": [rs.tag], "outbound": "direct"})),
+            _ => {}
+        }
+        rule_sets.push(json!({
+            "type": "remote",
+            "tag": rs.tag,
+            "format": rs.format,
+            "url": rs.url,
+            "http_client": "http-download",
+            "update_interval": "1d"
+        }));
+    }
     let mut route = json!({"final":"PROXY","auto_detect_interface":true,"default_domain_resolver":{"server":"dns-cn"}});
     if s.route_mode != "global" {
         rules.push(json!({"rule_set":["geosite-cn"],"outbound":"direct"}));
@@ -259,10 +372,11 @@ pub fn build_filtered(
         } else {
             RULESET_CDN.into()
         };
-        route["rule_set"] = json!([
-            {"type":"remote","tag":"geosite-cn","format":"binary","url":format!("{base}geosite/cn.srs"),"http_client":"http-download","update_interval":"1d"},
-            {"type":"remote","tag":"geoip-cn","format":"binary","url":format!("{base}geoip/cn.srs"),"http_client":"http-download","update_interval":"1d"}
-        ]);
+        rule_sets.push(json!({"type":"remote","tag":"geosite-cn","format":"binary","url":format!("{base}geosite/cn.srs"),"http_client":"http-download","update_interval":"1d"}));
+        rule_sets.push(json!({"type":"remote","tag":"geoip-cn","format":"binary","url":format!("{base}geoip/cn.srs"),"http_client":"http-download","update_interval":"1d"}));
+    }
+    if !rule_sets.is_empty() {
+        route["rule_set"] = json!(rule_sets);
     }
     route["rules"] = json!(rules);
     let addr = split_listen(&s.api_listen)?;
@@ -282,7 +396,7 @@ pub fn build_filtered(
     if !s.fakeip {
         config["dns"]["reverse_mapping"] = true.into();
     }
-    if s.route_mode != "global" || !s.dashboard_off {
+    if s.route_mode != "global" || !s.dashboard_off || !custom_rulesets.is_empty() {
         let mut client = json!({"tag":"http-download"});
         if s.download_detour == "PROXY" {
             client["detour"] = "PROXY".into();

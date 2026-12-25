@@ -11,6 +11,176 @@ use std::{
 
 use crate::link::Node;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRuleset {
+    pub url: String,
+    pub outbound: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_only: bool,
+}
+
+impl CustomRuleset {
+    /// Validates an HTTPS ruleset URL and rewrites GitHub web `/blob/` links
+    /// to their raw download URLs so sing-box fetches the ruleset instead of HTML.
+    pub fn normalize_url(raw: &str) -> Result<String> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+            bail!("规则集链接不能为空或包含空白字符");
+        }
+        let mut url = url::Url::parse(raw).context("规则集链接无效")?;
+        if url.scheme() != "https" {
+            bail!("规则集链接必须以 https:// 开头（明文 HTTP 下规则集可被篡改）");
+        }
+        if url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port() == Some(0)
+        {
+            bail!("规则集链接应包含有效主机和端口，不支持用户名或密码");
+        }
+        url.set_fragment(None);
+        if url.host_str() == Some("github.com") && url.port().is_none() {
+            let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+            if segments.len() >= 4 && segments[2] == "blob" {
+                let raw_path = format!(
+                    "/{}/{}/{}",
+                    segments[0],
+                    segments[1],
+                    segments[3..].join("/")
+                );
+                url.set_host(Some("raw.githubusercontent.com"))
+                    .context("转换 GitHub 规则集链接失败")?;
+                url.set_path(&raw_path);
+            }
+        }
+        let path_lower = url.path().to_ascii_lowercase();
+        if !path_lower.ends_with(".srs") && !path_lower.ends_with(".json") {
+            bail!("规则集链接应指向 .srs 或 .json 文件（支持自动转换 GitHub blob 链接）");
+        }
+        Ok(url.into())
+    }
+    pub fn format(&self) -> &'static str {
+        let path = url::Url::parse(&self.url)
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_else(|_| self.url.to_ascii_lowercase());
+        if path.ends_with(".json") {
+            "source"
+        } else {
+            "binary"
+        }
+    }
+    pub fn uses_github(&self) -> bool {
+        let normalized = Self::normalize_url(&self.url).unwrap_or_else(|_| self.url.clone());
+        normalized.starts_with("https://raw.githubusercontent.com/")
+            || normalized.starts_with("https://github.com/")
+    }
+    /// Pure IP rulesets fail sing-box 1.14 DNS rule validation (legacy address
+    /// filter fields). Skip DNS rules for obvious IP-only rulesets.
+    pub fn looks_like_ip(&self) -> bool {
+        let path = url::Url::parse(&self.url)
+            .map(|u| u.path().to_ascii_lowercase())
+            .unwrap_or_else(|_| self.url.to_ascii_lowercase());
+        if path.contains("/geoip/") {
+            return true;
+        }
+        let file = path.rsplit('/').next().unwrap_or_default();
+        if file.starts_with("geoip-") || file.starts_with("geoip_") {
+            return true;
+        }
+        let stem = file
+            .strip_suffix(".srs")
+            .or_else(|| file.strip_suffix(".json"))
+            .unwrap_or(file);
+        stem == "ip"
+            || stem == "geoip"
+            || stem.ends_with("-ip")
+            || stem.ends_with("_ip")
+            || matches!(
+                stem,
+                "cnip"
+                    | "privateip"
+                    | "telegramip"
+                    | "netflixip"
+                    | "mediaip"
+                    | "gamesip"
+                    | "trackerslistip"
+                    | "lanip"
+                    | "appleip"
+                    | "googleip"
+                    | "facebookip"
+                    | "twitterip"
+                    | "youtubeip"
+                    | "discordip"
+                    | "openaiip"
+                    | "cloudip"
+            )
+    }
+    pub fn short_name(&self) -> String {
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| self.url.clone())
+    }
+    pub fn format_text(&self) -> String {
+        if self.route_only {
+            format!("{} {} ip", self.url, self.outbound)
+        } else {
+            format!("{} {}", self.url, self.outbound)
+        }
+    }
+}
+
+pub fn normalize_ruleset_outbound(raw: &str) -> Result<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "block" | "reject" => Ok("block".into()),
+        "proxy" => Ok("PROXY".into()),
+        "direct" => Ok("direct".into()),
+        _ => bail!("无效出口 {:?}，仅支持 block / PROXY / direct", raw.trim()),
+    }
+}
+
+pub fn parse_custom_rulesets(text: &str) -> Result<Vec<CustomRuleset>> {
+    let mut rulesets = vec![];
+    for segment in text.split(|c: char| ",，;；\n\r".contains(c)) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let raw_url = tokens[i];
+            i += 1;
+            let Some(&raw_outbound) = tokens.get(i) else {
+                bail!(
+                    "格式应为“https://... <出口>”（出口可选 block / PROXY / direct），多条用逗号或换行分隔"
+                );
+            };
+            i += 1;
+            let url = CustomRuleset::normalize_url(raw_url)?;
+            let outbound = normalize_ruleset_outbound(raw_outbound)?;
+            let mut route_only = false;
+            if let Some(&opt) = tokens.get(i) {
+                if matches!(opt.to_ascii_lowercase().as_str(), "ip" | "route") {
+                    route_only = true;
+                    i += 1;
+                }
+            }
+            rulesets.push(CustomRuleset {
+                url,
+                outbound,
+                route_only,
+            });
+        }
+    }
+    Ok(rulesets)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -37,6 +207,8 @@ pub struct Settings {
     pub custom_proxy: Vec<String>,
     #[serde(deserialize_with = "null_vec")]
     pub custom_direct: Vec<String>,
+    #[serde(deserialize_with = "null_vec")]
+    pub custom_rulesets: Vec<CustomRuleset>,
 }
 
 pub fn random_secret() -> String {
@@ -69,6 +241,7 @@ impl Default for Settings {
             advanced_routing: false,
             custom_proxy: vec![],
             custom_direct: vec![],
+            custom_rulesets: vec![],
         }
     }
 }
@@ -296,6 +469,13 @@ pub fn atomic_write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
 }
 
 pub fn set_setting(s: &mut Settings, key: &str, text: &str) -> Result<()> {
+    if key == "custom_rulesets" {
+        let mut next = s.clone();
+        next.custom_rulesets = parse_custom_rulesets(text)?;
+        next.validate()?;
+        *s = next;
+        return Ok(());
+    }
     let mut value = serde_json::to_value(&*s)?;
     let current = value.get(key).context("未知设置")?;
     value[key] = match current {
@@ -375,6 +555,19 @@ impl Settings {
         {
             bail!("镜像前缀应以 https:// 开头（明文 HTTP 下内核、规则集和面板可被篡改）");
         }
+        let mut seen_rulesets = HashSet::new();
+        for rs in &self.custom_rulesets {
+            let normalized = CustomRuleset::normalize_url(&rs.url)?;
+            if !matches!(rs.outbound.as_str(), "block" | "PROXY" | "direct") {
+                bail!(
+                    "自定义规则集出口无效: {}（仅支持 block / PROXY / direct）",
+                    rs.outbound
+                );
+            }
+            if !seen_rulesets.insert(normalized) {
+                bail!("自定义规则集链接重复: {}", rs.url);
+            }
+        }
         Ok(())
     }
     pub fn risks(&self) -> Vec<String> {
@@ -385,8 +578,9 @@ impl Settings {
                 self.api_listen
             ));
         }
-        let mirrored =
-            !self.dashboard_off || (self.route_mode != "global" && self.ruleset_source == "github");
+        let mirrored = !self.dashboard_off
+            || (self.route_mode != "global" && self.ruleset_source == "github")
+            || self.custom_rulesets.iter().any(CustomRuleset::uses_github);
         if !self.mirror_prefix.is_empty() && mirrored {
             out.push(format!(
                 "镜像 {} 提供的规则集/面板无法校验，被篡改可让指定域名直连或窃取 API secret；仅使用可信镜像",
