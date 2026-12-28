@@ -476,6 +476,13 @@ pub fn set_setting(s: &mut Settings, key: &str, text: &str) -> Result<()> {
         *s = next;
         return Ok(());
     }
+    if key == "mirror_prefix" {
+        let mut next = s.clone();
+        next.mirror_prefix = normalize_mirror_prefix(text)?;
+        next.validate()?;
+        *s = next;
+        return Ok(());
+    }
     let mut value = serde_json::to_value(&*s)?;
     let current = value.get(key).context("未知设置")?;
     value[key] = match current {
@@ -549,12 +556,7 @@ impl Settings {
         if prefix.parse::<u8>().context("TUN 前缀无效")? > 32 {
             bail!("TUN 前缀应为 0–32");
         }
-        if !self.mirror_prefix.is_empty()
-            && (!self.mirror_prefix.starts_with("https://")
-                || self.mirror_prefix.chars().any(char::is_whitespace))
-        {
-            bail!("镜像前缀应以 https:// 开头（明文 HTTP 下内核、规则集和面板可被篡改）");
-        }
+        normalize_mirror_prefix(&self.mirror_prefix)?;
         let mut seen_rulesets = HashSet::new();
         for rs in &self.custom_rulesets {
             let normalized = CustomRuleset::normalize_url(&rs.url)?;
@@ -588,6 +590,49 @@ impl Settings {
             ));
         }
         out
+    }
+}
+
+/// Validates an HTTPS GitHub mirror prefix and ensures it ends with `/`
+/// so prefixing a full URL never concatenates into an invalid hostname.
+pub fn normalize_mirror_prefix(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if raw.chars().any(char::is_whitespace) {
+        bail!("镜像前缀应以 https:// 开头（明文 HTTP 下内核、规则集和面板可被篡改）");
+    }
+    let url = url::Url::parse(raw)
+        .context("镜像前缀无效，应为 https:// 开头的 URL，例如 https://ghproxy.net/")?;
+    if url.scheme() != "https" {
+        bail!("镜像前缀应以 https:// 开头（明文 HTTP 下内核、规则集和面板可被篡改）");
+    }
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        bail!("镜像前缀应包含有效主机和端口，不支持用户名、密码、查询参数或片段");
+    }
+    let mut normalized: String = url.into();
+    if !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    Ok(normalized)
+}
+
+pub fn apply_mirror(prefix: &str, url: &str) -> String {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return url.to_owned();
+    }
+    if prefix.ends_with('/') {
+        format!("{prefix}{url}")
+    } else {
+        format!("{prefix}/{url}")
     }
 }
 

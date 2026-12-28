@@ -243,7 +243,7 @@ pub fn latest_release() -> Result<Release> {
 /// Downloads the archive of a release and checks its digest.
 pub fn download(release: &Release, mirror: &str) -> Result<Vec<u8>> {
     let resp = github()?
-        .get(format!("{mirror}{}", release.url))
+        .get(profile::apply_mirror(mirror, &release.url))
         .send()?
         .error_for_status()?;
     let mut bytes = vec![];
@@ -429,6 +429,12 @@ pub fn stop(d: &Dirs) -> Result<()> {
     }
     if running(d) == Some(pid) {
         platform::terminate(pid, true)?;
+        for _ in 0..40 {
+            if running(d) != Some(pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     remove_pid(d);
     Ok(())
@@ -480,6 +486,18 @@ pub fn api_alive(listen: &str) -> bool {
 pub fn api_output(bin: &Path, s: &Settings, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(bin);
     // Other local users can read a process's argv but not its environment.
+    // Clear proxy env vars so local/LAN API calls never forward BOX_API_SECRET
+    // through an external HTTP proxy.
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.args([
         "api",
         "--url",
@@ -501,12 +519,12 @@ pub fn parse_selected(out: &str) -> String {
         })
         .unwrap_or_default()
 }
+pub fn group_state(bin: &Path, s: &Settings) -> Result<(String, HashMap<String, u32>)> {
+    let out = api_output(bin, s, &["group", "show", "PROXY"])?;
+    Ok((parse_selected(&out), parse_delays(&out)))
+}
 pub fn selected(bin: &Path, s: &Settings) -> Result<String> {
-    Ok(parse_selected(&api_output(
-        bin,
-        s,
-        &["group", "show", "PROXY"],
-    )?))
+    Ok(group_state(bin, s)?.0)
 }
 /// Parses `group show` member rows (`tag<TAB>type<TAB>123 ms`) into the latest
 /// URL-test delay per tag; untested or failed members print `-` and are omitted.
@@ -522,11 +540,7 @@ pub fn parse_delays(out: &str) -> HashMap<String, u32> {
         .collect()
 }
 pub fn delays(bin: &Path, s: &Settings) -> Result<HashMap<String, u32>> {
-    Ok(parse_delays(&api_output(
-        bin,
-        s,
-        &["group", "show", "PROXY"],
-    )?))
+    Ok(group_state(bin, s)?.1)
 }
 /// Spawns a real URL test through every PROXY member; results land in the
 /// core's URL-test history a few seconds later and are read back by `delays`.
@@ -535,7 +549,9 @@ pub fn urltest(bin: &Path, s: &Settings) -> Result<()> {
     Ok(())
 }
 pub fn select(bin: &Path, s: &Settings, tag: &str) -> Result<()> {
-    api_output(bin, s, &["group", "select", "PROXY", tag])?;
+    // End flag parsing before positional args so node tags starting with `-`
+    // are never interpreted as Cobra flags.
+    api_output(bin, s, &["group", "select", "--", "PROXY", tag])?;
     Ok(())
 }
 pub fn tail(d: &Dirs, n: usize) -> String {

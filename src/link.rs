@@ -222,7 +222,7 @@ pub fn parse(raw: &str) -> Result<Node> {
                     }
                     o["uuid"] = user.into();
                     put(&mut o, "flow", get(&["flow"]));
-                    let sec = get(&["security"]);
+                    let sec = get(&["security"]).to_ascii_lowercase();
                     if sec == "reality" {
                         tls.public_key = get(&["pbk"]);
                         tls.short_id = get(&["sid"]);
@@ -239,7 +239,7 @@ pub fn parse(raw: &str) -> Result<Node> {
                         bail!("{typ}: 缺少 password");
                     }
                     o["password"] = auth.into();
-                    if typ != "trojan" || get(&["security"]) != "none" {
+                    if typ != "trojan" || !get(&["security"]).eq_ignore_ascii_case("none") {
                         o["tls"] = tls.build();
                     }
                 }
@@ -316,8 +316,8 @@ pub fn parse(raw: &str) -> Result<Node> {
 
 fn parse_ss(body: &str) -> Result<Node> {
     let (body, tag) = body
-        .rsplit_once('#')
-        .map(|(b, t)| (b, unescape(t)))
+        .split_once('#')
+        .map(|(b, t)| (b, unescape(t).trim().to_owned()))
         .unwrap_or((body, String::new()));
     let body = if body.contains('@') {
         body.to_string()
@@ -381,7 +381,10 @@ fn parse_vmess(body: &str) -> Result<Node> {
     o["uuid"] = uuid.into();
     o["security"] = nonempty(string(&v, "scy"), "auto").into();
     o["alter_id"] = number(&v, "aid").into();
-    if matches!(string(&v, "tls").as_str(), "tls" | "reality") {
+    if matches!(
+        string(&v, "tls").to_ascii_lowercase().as_str(),
+        "tls" | "reality"
+    ) {
         o["tls"] = Tls {
             sni: nonempty(string(&v, "sni"), &nonempty(string(&v, "host"), &host)),
             alpn: csv(&string(&v, "alpn")),
@@ -418,17 +421,54 @@ pub fn nonempty(s: String, default: &str) -> String {
     }
 }
 
+fn ci_values<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    let Some(map) = v.as_object() else {
+        return vec![];
+    };
+    map.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, val)| val)
+        .collect()
+}
+fn value_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(_) | Value::Bool(_) => v.to_string(),
+        _ => String::new(),
+    }
+}
+/// Case-insensitive string lookup matching Go's `encoding/json` field matching.
+/// `serde_json::Map` serializes keys in ASCII order, so the last match wins
+/// when Go decodes the rendered config.
+pub fn ci_string(v: &Value, key: &str) -> String {
+    ci_values(v, key)
+        .last()
+        .map(|val| value_string(val))
+        .unwrap_or_default()
+}
+
 /// Whether an outbound has no transport encryption at all, exposing its traffic
 /// to on-path observers. Disabled certificate checks are deliberately not
 /// reported: many providers require them, so the reminder never goes away.
 pub fn unencrypted(o: &Value) -> bool {
-    let tls = o["tls"]["enabled"] == true;
+    let tls = ci_values(o, "tls")
+        .last()
+        .is_some_and(|t| ci_values(t, "enabled").last().is_some_and(|e| *e == true));
     match string(o, "type").as_str() {
         "vless" | "trojan" | "socks" | "http" => !tls,
-        "vmess" => !tls && matches!(string(o, "security").as_str(), "none" | "zero"),
+        "vmess" => {
+            !tls && matches!(
+                ci_string(o, "security").to_ascii_lowercase().as_str(),
+                "none" | "zero"
+            )
+        }
         "shadowsocks" => {
-            matches!(string(o, "method").as_str(), "none" | "plain")
-                && !string(o, "plugin_opts").split(';').any(|p| p == "tls")
+            let plugin_tls = ci_string(o, "plugin").eq_ignore_ascii_case("v2ray-plugin")
+                && ci_string(o, "plugin_opts").split(';').any(|p| p == "tls");
+            matches!(
+                ci_string(o, "method").to_ascii_lowercase().as_str(),
+                "none" | "plain"
+            ) && !plugin_tls
         }
         _ => false,
     }
@@ -454,8 +494,10 @@ pub const OUTBOUND_TYPES: &[&str] = &[
 
 /// Makes an outbound safe to hand to the core: a proxy protocol from
 /// [`OUTBOUND_TYPES`], without fields that point sing-box at local files,
-/// programs or network namespaces (`*_path`, `netns`, ...). Returns the cleaned
-/// outbound and the dotted paths of the removed fields.
+/// programs, network namespaces, host interface bindings or custom resolvers
+/// (`*_path`, `netns`, `bind_interface`, `routing_mark`, `domain_resolver`,
+/// ...). Field matching is case-insensitive to match Go's `encoding/json`.
+/// Returns the cleaned outbound and the dotted paths of the removed fields.
 pub fn sanitize(o: &Value) -> Result<(Value, Vec<String>)> {
     let typ = string(o, "type");
     if !OUTBOUND_TYPES.contains(&typ.as_str()) {
@@ -477,10 +519,21 @@ fn strip_local(v: &mut Value, at: &str, removed: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
             map.retain(|k, _| {
-                let local = k.ends_with("_path")
+                // Go's encoding/json matches struct fields case-insensitively, so
+                // inspect lower-cased keys to prevent parser-differential bypasses.
+                let lower = k.to_ascii_lowercase();
+                let local = lower.ends_with("_path")
                     || matches!(
-                        k.as_str(),
-                        "netns" | "data_directory" | "extra_args" | "torrc"
+                        lower.as_str(),
+                        "netns"
+                            | "data_directory"
+                            | "extra_args"
+                            | "torrc"
+                            | "bind_interface"
+                            | "inet4_bind_address"
+                            | "inet6_bind_address"
+                            | "routing_mark"
+                            | "domain_resolver"
                     );
                 if local {
                     removed.push(join(k));
@@ -500,6 +553,107 @@ fn strip_local(v: &mut Value, at: &str, removed: &mut Vec<String>) {
     }
 }
 
+/// Finds nodes whose `detour` target cannot start in sing-box (targets a
+/// built-in group/outbound, a missing/excluded node, or forms a cycle).
+/// `sing-box check` does not validate the detour graph, so catching these
+/// before installation prevents `sing-box run` startup crashes.
+pub fn invalid_detours(nodes: &[Node]) -> Vec<(String, String)> {
+    let mut active: HashMap<&str, String> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), ci_string(&n.outbound, "detour")))
+        .collect();
+    let mut invalid: HashMap<&str, String> = HashMap::new();
+    loop {
+        let bad: Vec<(&str, String)> = active
+            .iter()
+            .filter_map(|(&tag, target)| {
+                if target.is_empty() {
+                    return None;
+                }
+                if matches!(target.as_str(), "PROXY" | "auto" | "direct") {
+                    return Some((tag, format!("detour 不能指向内置出站 {target}")));
+                }
+                if target == tag {
+                    return Some((tag, "detour 存在循环依赖".into()));
+                }
+                if !active.contains_key(target.as_str()) {
+                    return Some((tag, format!("detour 目标 {target} 不存在")));
+                }
+                None
+            })
+            .collect();
+        if bad.is_empty() {
+            break;
+        }
+        for (tag, reason) in bad {
+            active.remove(tag);
+            invalid.insert(tag, reason);
+        }
+    }
+    let cyclic: Vec<&str> = active
+        .keys()
+        .copied()
+        .filter(|&start| {
+            let mut cur = start;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(next) = active.get(cur).filter(|s| !s.is_empty()) {
+                if !seen.insert(cur) {
+                    return true;
+                }
+                cur = next.as_str();
+            }
+            false
+        })
+        .collect();
+    for tag in cyclic {
+        invalid.insert(tag, "detour 存在循环依赖".into());
+    }
+    nodes
+        .iter()
+        .filter_map(|n| {
+            invalid
+                .get(n.tag.as_str())
+                .map(|reason| (n.tag.clone(), reason.clone()))
+        })
+        .collect()
+}
+
+fn split_links_in_line(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut starts = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0
+            || line[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if at_boundary && bytes[i].is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'+' | b'-' | b'.'))
+            {
+                j += 1;
+            }
+            if line[j..].starts_with("://") {
+                starts.push(i);
+                i = j + 3;
+                continue;
+            }
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(line.len());
+        let slice = line[start..end].trim();
+        if !slice.is_empty() {
+            out.push(slice);
+        }
+    }
+    out
+}
+
 pub fn parse_mixed(text: &str) -> (Vec<Node>, Vec<String>) {
     let decoded;
     let text = if !text.contains("://") {
@@ -511,10 +665,7 @@ pub fn parse_mixed(text: &str) -> (Vec<Node>, Vec<String>) {
     let mut nodes = vec![];
     let mut errors = vec![];
     for line in text.lines().filter(|l| !l.trim().starts_with(['#'])) {
-        for raw in line
-            .split_whitespace()
-            .filter(|s| s.contains("://") && !s.starts_with("//"))
-        {
+        for raw in split_links_in_line(line) {
             match parse(raw) {
                 Ok(n) => nodes.push(n),
                 Err(e) => errors.push(e.to_string()),

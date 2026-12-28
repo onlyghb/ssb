@@ -22,10 +22,11 @@ use ratatui::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -192,12 +193,34 @@ struct Finished {
     changed: bool,
     restart: bool,
 }
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+#[derive(Clone)]
+struct VersionCache {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    version: String,
+}
 struct Snapshot {
     app: App,
+    running: bool,
     status: String,
     selected: String,
     delays: HashMap<String, u32>,
     skipped: HashMap<String, String>,
+    version_cache: Option<VersionCache>,
+    log_stamp: Option<FileStamp>,
+    logs: Option<String>,
 }
 #[derive(Clone)]
 enum InputKind {
@@ -548,7 +571,11 @@ struct Ui {
     scroll: [usize; 4],
     query: [String; 4],
     log_scroll: usize,
+    running: bool,
     status: String,
+    logs: String,
+    log_stamp: Option<FileStamp>,
+    version_cache: Option<VersionCache>,
     selected: String,
     delays: HashMap<String, u32>,
     /// Nodes left out of config.json because the core rejected them.
@@ -568,6 +595,7 @@ struct Ui {
 }
 impl Ui {
     fn new(app: App) -> Self {
+        let running = core::running(&app.dirs).is_some();
         Self {
             app,
             tab: 0,
@@ -575,7 +603,11 @@ impl Ui {
             scroll: [0; 4],
             query: Default::default(),
             log_scroll: 0,
+            running,
             status: "正在读取状态…".into(),
+            logs: "（暂无日志）".into(),
+            log_stamp: None,
+            version_cache: None,
             selected: String::new(),
             delays: HashMap::new(),
             skipped: HashMap::new(),
@@ -591,6 +623,14 @@ impl Ui {
             snapshot: None,
             last_snapshot: Instant::now() - Duration::from_secs(10),
             quit_pending: false,
+        }
+    }
+    fn snapshot_interval(&self) -> Duration {
+        let testing = self.testing.is_some_and(|t| t.elapsed() < TESTING);
+        if testing || (self.running && self.tab == 0) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(4)
         }
     }
     fn launch(&mut self, op: Operation) {
@@ -615,11 +655,19 @@ impl Ui {
         });
         self.job = Some(rx);
     }
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        let mut redraw = false;
+        if let Some(started) = self.testing {
+            if started.elapsed() >= TESTING {
+                self.testing = None;
+                redraw = true;
+            }
+        }
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(done) => {
                     self.app = done.app;
+                    self.running = core::running(&self.app.dirs).is_some();
                     let success = done.result.is_ok();
                     match done.result {
                         Ok(m) => {
@@ -634,7 +682,7 @@ impl Ui {
                         }
                     }
                     self.submitted_editor = None;
-                    if done.changed && core::running(&self.app.dirs).is_some() {
+                    if done.changed && self.running {
                         self.dirty = true;
                     }
                     if done.restart && success {
@@ -644,11 +692,13 @@ impl Ui {
                     // Any older snapshot is discarded before refreshing after a mutation.
                     self.snapshot = None;
                     self.last_snapshot = Instant::now() - Duration::from_secs(10);
+                    redraw = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
                     self.error = true;
                     self.message = "后台操作意外退出".into();
+                    redraw = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -658,10 +708,17 @@ impl Ui {
                 Ok(snapshot) => {
                     if self.job.is_none() {
                         self.app = snapshot.app;
+                        self.running = snapshot.running;
                         self.status = snapshot.status;
                         self.selected = snapshot.selected;
                         self.delays = snapshot.delays;
                         self.skipped = snapshot.skipped;
+                        self.version_cache = snapshot.version_cache;
+                        self.log_stamp = snapshot.log_stamp;
+                        if let Some(logs) = snapshot.logs {
+                            self.logs = logs;
+                        }
+                        redraw = true;
                     }
                     self.snapshot = None;
                 }
@@ -671,26 +728,65 @@ impl Ui {
         }
         if self.snapshot.is_none()
             && self.job.is_none()
-            && self.last_snapshot.elapsed() >= Duration::from_secs(2)
+            && self.last_snapshot.elapsed() >= self.snapshot_interval()
         {
             let app = self.app.clone();
+            let mut version_cache = self.version_cache.clone();
+            let prev_log_stamp = self.log_stamp.clone();
+            let read_logs = self.tab == 0 || prev_log_stamp.is_none();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let app = App::open(&app.dirs.base).unwrap_or(app);
-                let status = app.status_text();
-                let selected = status
-                    .lines()
-                    .find_map(|l| l.strip_prefix("当前出口: "))
-                    .unwrap_or_default()
-                    .into();
-                let delays = app.node_delays();
+                let running_pid = core::running(&app.dirs);
+                let bin = core::locate(&app.dirs, &app.state.settings).ok();
+                let bin_version = bin.as_ref().map(|path| {
+                    let stamp = file_stamp(path);
+                    let cached = version_cache
+                        .as_ref()
+                        .filter(|c| c.path == *path && c.stamp == stamp)
+                        .map(|c| c.version.clone());
+                    let ver = cached.unwrap_or_else(|| {
+                        let v = core::version(path).unwrap_or_else(|e| e.to_string());
+                        version_cache = Some(VersionCache {
+                            path: path.clone(),
+                            stamp,
+                            version: v.clone(),
+                        });
+                        v
+                    });
+                    (path.as_path(), ver)
+                });
+                let alive = core::api_alive(&app.state.settings.api_listen);
+                let (selected, delays) = if alive && running_pid.is_some() {
+                    bin.as_deref()
+                        .and_then(|p| core::group_state(p, &app.state.settings).ok())
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let bin_ref = bin_version.as_ref().map(|(p, v)| (*p, v.as_str()));
+                let status = app.format_status(running_pid, bin_ref, alive, &selected);
                 let skipped = app.skipped_nodes().into_iter().collect();
+                let (log_stamp, logs) = if read_logs {
+                    let stamp = file_stamp(&app.dirs.log());
+                    if stamp != prev_log_stamp {
+                        (stamp, Some(core::tail(&app.dirs, 500)))
+                    } else {
+                        (prev_log_stamp, None)
+                    }
+                } else {
+                    (prev_log_stamp, None)
+                };
                 let _ = tx.send(Snapshot {
                     app,
+                    running: running_pid.is_some(),
                     status,
                     selected,
                     delays,
                     skipped,
+                    version_cache,
+                    log_stamp,
+                    logs,
                 });
             });
             self.snapshot = Some(rx);
@@ -699,6 +795,7 @@ impl Ui {
         for tab in 1..4 {
             self.cursor[tab] = self.cursor[tab].min(self.len(tab).saturating_sub(1));
         }
+        redraw
     }
     fn len(&self, tab: usize) -> usize {
         self.visible_indices(tab).len()
@@ -1041,12 +1138,13 @@ impl Ui {
                     subscription::local_time(&s.updated_at, true)
                 };
                 let usage = s.userinfo.as_ref().filter(|u| u.total > 0).map(|u| {
-                    let used = u.upload + u.download;
+                    let used = u.upload.saturating_add(u.download).max(0);
+                    let pct = (used as u128).saturating_mul(100) / (u.total as u128);
                     format!(
                         "{} / {}（{}%）",
                         subscription::human_bytes(used),
                         subscription::human_bytes(u.total),
-                        used * 100 / u.total
+                        pct
                     )
                 });
                 let expiry = s
@@ -1253,14 +1351,18 @@ impl Ui {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        if core::running(&self.app.dirs).is_some() {
+        if self.running {
             status.push(Span::styled("● 运行中", Style::default().fg(Color::Green)));
             if !self.selected.is_empty() {
                 status.push(Span::styled(" · 出口 ", dim));
-                status.push(Span::styled(
-                    self.selected.clone(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ));
+                let style = if self.selected == "direct" {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                };
+                status.push(Span::styled(self.selected.clone(), style));
             }
         } else {
             status.push(Span::styled("○ 未运行", dim));
@@ -1334,8 +1436,7 @@ impl Ui {
                     .block(Block::default().padding(Padding::left(1))),
                 areas[0],
             );
-            let logs = core::tail(&self.app.dirs, 500);
-            let lines: Vec<_> = logs.lines().collect();
+            let lines: Vec<_> = self.logs.lines().collect();
             let visible = areas[1].height.saturating_sub(2) as usize;
             let end = lines
                 .len()
@@ -1702,7 +1803,10 @@ fn status_lines(status: &str) -> Vec<Line<'static>> {
                 Style::default().fg(Color::Green)
             } else if value.starts_with("不可达") || value.starts_with("未找到") {
                 Style::default().fg(Color::Red)
-            } else if value.starts_with("未运行") || key == "跳过节点" {
+            } else if value.starts_with("未运行")
+                || key == "跳过节点"
+                || (key == "当前出口" && value == "direct")
+            {
                 Style::default().fg(Color::Yellow)
             } else if key == "当前出口" {
                 Style::default().add_modifier(Modifier::BOLD)
@@ -1749,25 +1853,46 @@ pub fn run(mut app: App) -> Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
     let mut ui = Ui::new(app);
+    let mut needs_draw = true;
     loop {
-        ui.tick();
+        if ui.tick() {
+            needs_draw = true;
+        }
         if ui.quit_pending && ui.job.is_none() {
             break;
         }
-        terminal.draw(|f| ui.draw(f))?;
-        if event::poll(Duration::from_millis(100))? {
+        if needs_draw {
+            terminal.draw(|f| ui.draw(f))?;
+            needs_draw = false;
+        }
+        let poll = if ui.job.is_some() || ui.snapshot.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(200)
+        };
+        if event::poll(poll)? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    let prev_tab = ui.tab;
                     if ui.key(k) {
                         break;
                     }
+                    if ui.tab == 0 && prev_tab != 0 {
+                        // Refresh logs promptly when switching back to the status tab.
+                        ui.last_snapshot = Instant::now() - Duration::from_secs(10);
+                    }
+                    needs_draw = true;
                 }
                 Event::Paste(text) => {
                     if let Some(editor) = &mut ui.editor {
                         if editor.text.len() + text.len() <= 16 << 20 {
                             editor.insert(&text);
+                            needs_draw = true;
                         }
                     }
+                }
+                Event::Resize(_, _) => {
+                    needs_draw = true;
                 }
                 _ => {}
             }

@@ -577,3 +577,99 @@ fn group_show_rows_yield_url_test_delays() {
     assert_eq!(delays.get("n2"), None);
     assert_eq!(delays.len(), 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn select_terminates_flags_and_api_clears_proxy_env() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    let bin = fake_core(
+        &mut a,
+        "#!/bin/sh\necho \"args:$*\"\necho \"proxy:${HTTP_PROXY:-none}:${http_proxy:-none}\"\n",
+    );
+    let out = core::api_output(
+        &bin,
+        &a.state.settings,
+        &["group", "select", "--", "PROXY", "- HK 01"],
+    )
+    .unwrap();
+    assert!(
+        out.contains("args:api --url http://127.0.0.1:9090 group select -- PROXY - HK 01"),
+        "{out}"
+    );
+    assert!(out.contains("proxy:none:none"), "{out}");
+
+    // Verify `core::select` itself emits `--` before positional args.
+    let bin = fake_core(
+        &mut a,
+        "#!/bin/sh\n[ \"$4\" = group ] && [ \"$5\" = select ] && [ \"$6\" = -- ] && [ \"$7\" = PROXY ] && [ \"$8\" = \"--help\" ] || exit 1\n",
+    );
+    core::select(&bin, &a.state.settings, "--help").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_restart_validation_keeps_running_core_alive() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.add_nodes("trojan://p@proxy.test:443#test").unwrap();
+    a.state.settings.tun_enabled = false;
+    fake_core(
+        &mut a,
+        "#!/bin/sh\necho 'FATAL broken config' >&2\nexit 1\n",
+    );
+    a.save().unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    record_running(&a, child.id());
+    let result = a.restart();
+    let survived = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(result.is_err());
+    assert!(
+        survived,
+        "restart stopped the running core before validating the new config"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn generation_cascades_invalid_detours_when_target_is_rejected() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.state.manual_nodes = vec![
+        ssb::link::Node {
+            tag: "bad-relay".into(),
+            raw: String::new(),
+            outbound: serde_json::json!({"type":"trojan","tag":"bad-relay","server":"a.test","server_port":443,"password":"p","tls":{"enabled":true}}),
+        },
+        ssb::link::Node {
+            tag: "dependent".into(),
+            raw: String::new(),
+            outbound: serde_json::json!({"type":"trojan","tag":"dependent","server":"b.test","server_port":443,"password":"p","detour":"bad-relay","tls":{"enabled":true}}),
+        },
+        ssb::link::Node {
+            tag: "good".into(),
+            raw: String::new(),
+            outbound: serde_json::json!({"type":"trojan","tag":"good","server":"c.test","server_port":443,"password":"p","tls":{"enabled":true}}),
+        },
+    ];
+    fake_core(
+        &mut a,
+        "#!/bin/sh\ngrep -q '\"tag\": \"bad-relay\"' \"$3\" && { echo 'FATAL[0000] initialize outbound[3]: bad relay' >&2; exit 1; }\nexit 0\n",
+    );
+    let warn = a.generate().unwrap();
+    assert!(warn.contains("已跳过 2 个"), "{warn}");
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(a.dirs.config()).unwrap()).unwrap();
+    assert_eq!(
+        cfg["outbounds"][0]["outbounds"],
+        serde_json::json!(["auto", "good", "direct"])
+    );
+}

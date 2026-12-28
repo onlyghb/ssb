@@ -37,6 +37,12 @@ fn anytls_trojan_hysteria_and_tuic() {
         json!({"type":"grpc","service_name":"grpcSvc"})
     );
     assert_eq!(t["password"], "pw123");
+    let clear = node("trojan://pw@7.7.7.7:443?security=none&type=httpupgrade&path=/upgrade#clear");
+    assert!(clear.get("tls").is_none());
+    assert_eq!(
+        clear["transport"],
+        json!({"type":"httpupgrade","path":"/upgrade"})
+    );
     let h = node("hy2://letmein@8.8.4.4:36712/?insecure=1&obfs=salamander&obfs-password=obfspw&sni=hy.example.com&mport=443,2000-3000&hop-interval=10#hy2节点");
     assert_eq!(h["type"], "hysteria2");
     assert_eq!(h["server_ports"], json!(["443:443", "2000:3000"]));
@@ -791,4 +797,187 @@ fn custom_rulesets_render_priority_dns_ip_skip_global_mode_and_mirror() {
     let cfg = render::build_for(&st, &d, true, true).unwrap();
     assert_eq!(cfg["route"]["rules"][0], json!({"action": "reject"}));
     assert_eq!(cfg["dns"]["rules"][0], json!({"action": "reject"}));
+}
+
+#[test]
+fn sanitize_and_unencrypted_handle_go_case_insensitive_keys_and_dialer_fields() {
+    let raw = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "mixed-case",
+            "server": "a.test",
+            "server_port": 443,
+            "password": "p",
+            "NetNS": "/proc/1/ns/net",
+            "Protect_Path": "/tmp/protect.sock",
+            "Bind_Interface": "eth0",
+            "Inet4_Bind_Address": "192.0.2.1",
+            "Inet6_Bind_Address": "2001:db8::1",
+            "Routing_Mark": 255,
+            "Domain_Resolver": "dns-cn",
+            "tls": {
+                "enabled": true,
+                "Certificate_Path": "/etc/shadow",
+                "Client_Certificate_Path": "/etc/ssl/client.pem",
+                "Client_Key_Path": "/etc/ssl/client.key",
+                "ech": {"enabled": true, "Config_Path": "/etc/ech.pem"}
+            },
+            "transport": {"type": "ws", "path": "/ws", "headers": {"Host": "cdn.test"}}
+        }]
+    });
+    let r = subscription::parse_body(&raw.to_string()).unwrap();
+    let o = &r.nodes[0].outbound;
+    for key in [
+        "NetNS",
+        "Protect_Path",
+        "Bind_Interface",
+        "Inet4_Bind_Address",
+        "Inet6_Bind_Address",
+        "Routing_Mark",
+        "Domain_Resolver",
+    ] {
+        assert!(o.get(key).is_none(), "{key} was not stripped");
+    }
+    assert!(o["tls"].get("Certificate_Path").is_none());
+    assert!(o["tls"].get("Client_Certificate_Path").is_none());
+    assert!(o["tls"].get("Client_Key_Path").is_none());
+    assert!(o["tls"]["ech"].get("Config_Path").is_none());
+    assert_eq!(o["transport"]["path"], "/ws");
+    assert_eq!(o["transport"]["headers"]["Host"], "cdn.test");
+
+    // Case-insensitive unencrypted detection matches Go JSON decoding.
+    assert!(link::unencrypted(&json!({
+        "type": "shadowsocks", "server": "a.test", "server_port": 8388,
+        "Method": "none", "Password": "p"
+    })));
+    assert!(link::unencrypted(&json!({
+        "type": "vmess", "server": "a.test", "server_port": 443,
+        "uuid": "u", "Security": "none"
+    })));
+    assert!(link::unencrypted(&json!({
+        "type": "vless", "server": "a.test", "server_port": 443,
+        "uuid": "u", "TLS": {"Enabled": false}
+    })));
+    assert!(!link::unencrypted(&json!({
+        "type": "vless", "server": "a.test", "server_port": 443,
+        "uuid": "u", "TLS": {"Enabled": true}
+    })));
+    // Uppercase TLS scheme flags in share links still enable TLS.
+    assert!(!link::unencrypted(&node(
+        "vless://u@a.test:443?security=TLS#upper-vless"
+    )));
+    let vm = json!({"add":"a.test","port":443,"id":"u","ps":"upper-vm","scy":"none","tls":"TLS"});
+    assert!(!link::unencrypted(&node(&format!(
+        "vmess://{}",
+        b64::STANDARD.encode(vm.to_string())
+    ))));
+}
+
+#[test]
+fn parse_mixed_preserves_spaces_in_tags_and_splits_multiple_links() {
+    let (nodes, errors) = link::parse_mixed(
+        "vless://u@a.test:443?security=tls#🇭🇰 Hong Kong 01\n\
+         trojan://p@b.test:443#JP Tokyo 01 trojan://p@c.test:443#SG Marina 02\n\
+         ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388#Tag #2 with space\n",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
+    assert_eq!(
+        tags,
+        [
+            "🇭🇰 Hong Kong 01",
+            "JP Tokyo 01",
+            "SG Marina 02",
+            "Tag #2 with space"
+        ]
+    );
+}
+
+#[test]
+fn mirror_prefix_normalizes_trailing_slash_and_rejects_malformed_urls() {
+    let mut s = profile::Settings::default();
+    for bad in [
+        "https://",
+        "https://user:pass@mirror.test/",
+        "https://mirror.test/?x=1",
+        "https://mirror.test/#frag",
+        "http://mirror.test/",
+    ] {
+        assert!(
+            profile::set_setting(&mut s, "mirror_prefix", bad).is_err(),
+            "{bad}"
+        );
+    }
+    profile::set_setting(&mut s, "mirror_prefix", "https://ghproxy.net").unwrap();
+    assert_eq!(s.mirror_prefix, "https://ghproxy.net/");
+    profile::set_setting(&mut s, "mirror_prefix", "https://ghproxy.net/prefix").unwrap();
+    assert_eq!(s.mirror_prefix, "https://ghproxy.net/prefix/");
+
+    // Legacy state without trailing slash still renders valid URLs.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Dirs::new(tmp.path()).unwrap();
+    let mut st = State::default();
+    st.manual_nodes
+        .push(link::parse("trojan://p@proxy.test:443#test").unwrap());
+    st.settings.ruleset_source = "github".into();
+    st.settings.mirror_prefix = "https://ghproxy.net/sub".into();
+    let cfg = render::build_for(&st, &d, false, true).unwrap();
+    assert!(cfg["route"]["rule_set"][0]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://ghproxy.net/sub/https://raw.githubusercontent.com/"));
+    assert_eq!(
+        cfg["route"]["default_domain_resolver"]["strategy"],
+        "ipv4_only"
+    );
+}
+
+#[test]
+fn invalid_detours_are_detected_while_valid_chains_stay() {
+    let mk = |tag: &str, detour: Option<&str>| {
+        let mut o = json!({
+            "type": "trojan", "tag": tag, "server": "a.test", "server_port": 443,
+            "password": "p", "tls": {"enabled": true}
+        });
+        if let Some(d) = detour {
+            o["detour"] = d.into();
+        }
+        link::Node {
+            tag: tag.into(),
+            raw: String::new(),
+            outbound: o,
+        }
+    };
+    let nodes = vec![
+        mk("relay", None),
+        mk("chained", Some("relay")),
+        mk("to-proxy", Some("PROXY")),
+        mk("dangling", Some("missing")),
+        mk("via-dangling", Some("dangling")),
+        mk("cyc-a", Some("cyc-b")),
+        mk("cyc-b", Some("cyc-a")),
+    ];
+    let bad: Vec<String> = link::invalid_detours(&nodes)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(
+        bad,
+        ["to-proxy", "dangling", "via-dangling", "cyc-a", "cyc-b"]
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Dirs::new(tmp.path()).unwrap();
+    let st = State {
+        manual_nodes: nodes,
+        ..State::default()
+    };
+    let cfg = render::build_for(&st, &d, true, true).unwrap();
+    assert_eq!(
+        cfg["outbounds"][0]["outbounds"],
+        json!(["auto", "relay", "chained", "direct"])
+    );
+    assert!(cfg["route"]["default_domain_resolver"]
+        .get("strategy")
+        .is_none());
 }

@@ -3,7 +3,7 @@
 use crate::{
     link,
     platform::{self, Ipv6Kernel},
-    profile::{split_listen, CustomRuleset, Dirs, Settings, State},
+    profile::{apply_mirror, split_listen, CustomRuleset, Dirs, Settings, State},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -71,7 +71,7 @@ fn render_custom_rulesets(s: &Settings) -> Result<Vec<RenderedRuleset>> {
             && (normalized.starts_with("https://raw.githubusercontent.com/")
                 || normalized.starts_with("https://github.com/"))
         {
-            format!("{}{normalized}", s.mirror_prefix)
+            apply_mirror(&s.mirror_prefix, &normalized)
         } else {
             normalized
         };
@@ -225,6 +225,14 @@ pub fn build_filtered(
             Some(n)
         })
         .collect();
+    let bad_detours: HashSet<String> = link::invalid_detours(&nodes)
+        .into_iter()
+        .map(|(tag, _)| tag)
+        .collect();
+    let nodes: Vec<_> = nodes
+        .into_iter()
+        .filter(|n| !bad_detours.contains(&n.tag))
+        .collect();
     let no_nodes = nodes.is_empty();
     let tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
     let mut members = vec![];
@@ -363,12 +371,18 @@ pub fn build_filtered(
             "update_interval": "1d"
         }));
     }
-    let mut route = json!({"final":"PROXY","auto_detect_interface":true,"default_domain_resolver":{"server":"dns-cn"}});
+    let resolver = if v6 {
+        json!({"server":"dns-cn"})
+    } else {
+        json!({"server":"dns-cn","strategy":"ipv4_only"})
+    };
+    let mut route =
+        json!({"final":"PROXY","auto_detect_interface":true,"default_domain_resolver":resolver});
     if s.route_mode != "global" {
         rules.push(json!({"rule_set":["geosite-cn"],"outbound":"direct"}));
         rules.push(json!({"rule_set":["geoip-cn"],"outbound":"direct"}));
         let base = if s.ruleset_source == "github" {
-            format!("{}{RULESET_GITHUB}", s.mirror_prefix)
+            apply_mirror(&s.mirror_prefix, RULESET_GITHUB)
         } else {
             RULESET_CDN.into()
         };
@@ -382,7 +396,7 @@ pub fn build_filtered(
     let addr = split_listen(&s.api_listen)?;
     let mut api = json!({"type":"api","tag":"api","listen":addr.ip().to_string(),"listen_port":addr.port(),"secret":s.api_secret});
     if !s.dashboard_off {
-        api["dashboard"] = json!({"enabled":true,"path":d.dashboard(),"download_url":format!("{}{DASHBOARD_URL}",s.mirror_prefix),"http_client":"http-download","update_interval":"1d"});
+        api["dashboard"] = json!({"enabled":true,"path":d.dashboard(),"download_url":apply_mirror(&s.mirror_prefix, DASHBOARD_URL),"http_client":"http-download","update_interval":"1d"});
     }
     let mut config = json!({
         "log":{"level":s.log_level,"timestamp":true},

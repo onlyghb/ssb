@@ -241,7 +241,7 @@ fn run() -> Result<()> {
                     bail!("用法: ssb settings set <键> <值>");
                 }
                 profile::set_setting(&mut a.state.settings, &args[1], &args[2])?;
-                a.save()?;
+                // `generate` saves state.json only after `sing-box check` succeeds.
                 regen(&a)?;
             }
         }

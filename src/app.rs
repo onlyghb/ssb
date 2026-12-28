@@ -124,6 +124,19 @@ impl App {
             })
             .collect();
         let mut exclude: HashSet<String> = skipped.iter().map(|(tag, _)| tag.clone()).collect();
+        let prune_detours = |exclude: &mut HashSet<String>, skipped: &mut Vec<(String, String)>| {
+            let active: Vec<_> = nodes
+                .iter()
+                .filter(|n| !exclude.contains(&n.tag))
+                .cloned()
+                .collect();
+            for (tag, reason) in link::invalid_detours(&active) {
+                if exclude.insert(tag.clone()) {
+                    skipped.push((tag, reason));
+                }
+            }
+        };
+        prune_detours(&mut exclude, &mut skipped);
         self.dirs.ensure()?;
         // One check per rejected node: the core reports only its first error.
         let (file, warnings) = loop {
@@ -144,7 +157,8 @@ impl App {
                 Ok(warnings) => break (tmp, warnings),
                 Err(error) => match rejected_node(&config, &format!("{error:#}")) {
                     Some((tag, reason)) if exclude.insert(tag.clone()) => {
-                        skipped.push((tag, reason))
+                        skipped.push((tag, reason));
+                        prune_detours(&mut exclude, &mut skipped);
                     }
                     _ => return Err(error),
                 },
@@ -485,12 +499,15 @@ impl App {
         core::stop(&self.dirs)
     }
     pub fn restart(&self) -> Result<String> {
-        // Check before stopping a running core that still has its previous nodes.
+        // Validate and render the new config before stopping the running core,
+        // so a broken config never tears down protection and TUN downtime stays brief.
         self.require_nodes()?;
+        let (bin, warning) = self.prepare()?;
         if core::running(&self.dirs).is_some() {
             self.stop()?;
         }
-        self.start()
+        core::start(&bin, &self.dirs)?;
+        Ok(warning)
     }
     pub fn run_core(&self) -> Result<()> {
         self.require_nodes()?;
@@ -560,31 +577,50 @@ impl App {
         )
     }
     pub fn status_text(&self) -> String {
-        let mut out = match core::running(&self.dirs) {
+        let running = core::running(&self.dirs);
+        let bin = core::locate(&self.dirs, &self.state.settings)
+            .ok()
+            .map(|p| {
+                let ver = core::version(&p).unwrap_or_else(|e| e.to_string());
+                (p, ver)
+            });
+        let alive = core::api_alive(&self.state.settings.api_listen);
+        let selected = if alive && running.is_some() {
+            bin.as_ref()
+                .and_then(|(p, _)| core::selected(p, &self.state.settings).ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let bin_ref = bin.as_ref().map(|(p, v)| (p.as_path(), v.as_str()));
+        self.format_status(running, bin_ref, alive, &selected)
+    }
+    pub fn format_status(
+        &self,
+        running: Option<u32>,
+        bin: Option<(&Path, &str)>,
+        alive: bool,
+        selected: &str,
+    ) -> String {
+        let mut out = match running {
             Some(pid) => format!("sing-box: 运行中 (pid {pid})\n"),
             None => "sing-box: 未运行\n".into(),
         };
-        match core::locate(&self.dirs, &self.state.settings) {
-            Ok(bin) => out.push_str(&format!(
-                "二进制: {} ({})\n",
-                bin.display(),
-                core::version(&bin).unwrap_or_else(|e| e.to_string())
-            )),
-            Err(_) => out.push_str("二进制: 未找到\n"),
+        match bin {
+            Some((bin, version)) => {
+                out.push_str(&format!("二进制: {} ({version})\n", bin.display()))
+            }
+            None => out.push_str("二进制: 未找到\n"),
         }
         let s = &self.state.settings;
-        let alive = core::api_alive(&s.api_listen);
         out.push_str(&format!(
             "API 服务: {}（{}，secret {}）\n",
             if alive { "可达" } else { "不可达" },
             s.api_listen,
             s.api_secret
         ));
-        if alive {
-            let selected = self.selected_node();
-            if !selected.is_empty() {
-                out.push_str(&format!("当前出口: {selected}\n"));
-            }
+        if alive && !selected.is_empty() {
+            out.push_str(&format!("当前出口: {selected}\n"));
         }
         out.push_str(&format!(
             "节点数: {}（手动 {} + 订阅 {} 个源）\n",
